@@ -129,6 +129,9 @@ pub struct JumpConfig {
     pub ready: String,
     #[serde(default = "default_prompt")]
     pub prompt: String,
+    /// What says the account's password has expired and must be changed: the session stops there.
+    #[serde(default = "default_expired")]
+    pub expired: String,
     /// The escape character of the first hop's ssh, `none` when it has none.
     #[serde(default = "default_escape")]
     pub escape: String,
@@ -193,6 +196,11 @@ fn default_ready() -> String {
 }
 fn default_prompt() -> String {
     r"(?i)(password|passphrase|mot de passe|verification code)[^\n]*: ?$".to_string()
+}
+// A forced password change: the account's password was accepted but has expired. Never a warning
+// that it will expire, which a shell prints and then carries on.
+fn default_expired() -> String {
+    r"(?i)(current password|\(current\)[^\n]*password|password (has )?expired|expired password|(required|must) to change your password|must change your password|new password[^\n]*: ?$|mot de passe (a )?expir)".to_string()
 }
 fn default_escape() -> String {
     "~".to_string()
@@ -329,6 +337,7 @@ struct Jump {
     cfg: JumpConfig,
     ready: Regex,
     prompt: Regex,
+    expired: Regex,
     escape: Option<u8>,
     addr: SocketAddr,
     token: String,
@@ -371,6 +380,7 @@ impl Jump {
         let local = cfg.command.is_empty();
         let ready = Regex::new(&cfg.ready).map_err(|e| bad(format!("ready: {e}")))?;
         let prompt = Regex::new(&cfg.prompt).map_err(|e| bad(format!("prompt: {e}")))?;
+        let expired = Regex::new(&cfg.expired).map_err(|e| bad(format!("expired: {e}")))?;
         let answers = cfg
             .answers
             .iter()
@@ -395,6 +405,7 @@ impl Jump {
             cfg,
             ready,
             prompt,
+            expired,
             from_config: answers,
             origin: Mutex::new(HashMap::new()),
             refused: Mutex::new(HashSet::new()),
@@ -649,6 +660,11 @@ impl Jump {
             if screen.contains(&marker) {
                 screen.clear();
                 return Ok(());
+            }
+            // Checked before any question: the password was accepted, but answering what follows
+            // would change it from here.
+            if self.expired.is_match(&screen.text()) {
+                bail!(lang::fill(st.jump_password_expired, &[("name", name), ("tail", &screen.tail())]));
             }
             let last = screen.last_line();
             if self.prompt.is_match(&last) {
@@ -1089,6 +1105,10 @@ impl Screen {
         strip_ansi(&self.raw).contains(needle)
     }
 
+    fn text(&self) -> String {
+        strip_ansi(&self.raw)
+    }
+
     fn last_line(&self) -> String {
         let text = strip_ansi(&self.raw);
         visible(text.rsplit('\n').next().unwrap_or("")).to_string()
@@ -1241,6 +1261,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_expired_password_stops_the_session_instead_of_asking() {
+        let dir = std::env::temp_dir().join(format!("kdt-jump-expired-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("login.sh");
+        std::fs::write(&script, "printf 'Password: '; IFS= read -r p\nprintf 'WARNING: Your password has expired.\\nCurrent Password: '; IFS= read -r q\nexec sh\n").unwrap();
+        let yaml = format!("name: t\ncontexts: [t]\nthen: ['sh {}']\nopen_timeout: 20\nanswers: [{{match: '(?i)^password', secret: good}}]\n", script.display());
+        let jump = Jump::new(serde_yaml::from_str(&yaml).unwrap()).await.unwrap();
+        let (asker, asked) = answering("never");
+        let err = jump.open(Some(&asker), false).await.err().unwrap();
+        drop(asker);
+        assert_eq!(asked.await.unwrap(), 0, "nothing asked");
+        assert!(lang::reads_as(&err.to_string(), lang::active().jump_password_expired), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn an_answer_comes_from_the_secret_then_what_was_kept_then_the_person() {
         let _turn = crate::secretref::test_guard().await;
         let dir = std::env::temp_dir().join(format!("kdt-jump-answers-{}", std::process::id()));
@@ -1355,6 +1392,20 @@ mod tests {
     fn the_default_patterns_tell_a_prompt_from_a_shell() {
         let ready = Regex::new(&default_ready()).unwrap();
         let prompt = Regex::new(&default_prompt()).unwrap();
+        let expired = Regex::new(&default_expired()).unwrap();
+        for forced in [
+            "Current Password:",
+            "(current) UNIX password:",
+            "WARNING: Your password has expired.\nYou must change your password now and login again!",
+            "You are required to change your password immediately (administrator enforced)",
+            "New password: ",
+            "Password expired. Change your password now.",
+        ] {
+            assert!(expired.is_match(forced), "{forced}");
+        }
+        for fine in ["me@host's password: ", "Warning: your password will expire in 5 days", "[me@jump ~]$", "Last login: Thu Dec  4"] {
+            assert!(!expired.is_match(fine), "{fine}");
+        }
         assert!(ready.is_match("[me@jump ~]$"));
         assert!(ready.is_match("root@jump:~#"));
         assert!(!ready.is_match("Welcome"));

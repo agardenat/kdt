@@ -880,6 +880,7 @@ jumps:
 | `connect` | What opens the stream on the last hop; `%h`, `%p` = API server host and port | `nc %h %p` |
 | `ready` | Regular expression of the shell prompt, matched on the last line | `[$#] ?$` |
 | `prompt` | Regular expression of a question to ask (password, code) | password, passphrase, code |
+| `expired` | Regular expression of a forced password change: the session stops on "password expired" instead of asking | `Current Password`, `(current) … password`, `password expired`, `New password:`… |
 | `escape` | Escape character of the first hop's `ssh`, `none` if it has none | `~` |
 | `open_timeout` | Time allowed to open a session, in seconds, typing excluded | `120` |
 | `spare` | Sessions opened ahead of time, up to the final prompt | `2` |

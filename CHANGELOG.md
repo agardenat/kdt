@@ -8,6 +8,13 @@ tag `v<version>` qui a déclenché sa publication.
 Les entrées jusqu'à la 1.24.0 incluse ont été reconstruites après coup depuis l'historique git :
 elles disent ce que chaque version a apporté, pas ce qui en avait été annoncé à l'époque.
 
+## [2.14.1] — 2026-12-04
+
+- **fix(jump)** — un mot de passe expiré n'est plus présenté comme une question de plus : quand le
+  serveur impose un changement (`Current Password:`, `(current) UNIX password`, `Password expired`,
+  `New password:`…), l'ouverture du rebond s'arrête sur « mot de passe expiré » avec la fin de la
+  sortie, et rien n'est saisi ni retenu. Clé `expired` pour adapter la détection.
+
 ## [2.14.0] — 2026-12-04
 
 - **feat(config)** — le fichier de configuration peut ne plus contenir ni secret ni commande, et

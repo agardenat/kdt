@@ -893,6 +893,7 @@ jumps:
 | `connect` | Ce qui ouvre le flux sur le dernier saut ; `%h`, `%p` = hôte et port de l'apiserver | `nc %h %p` |
 | `ready` | Expression régulière de l'invite du shell, lue sur la dernière ligne | `[$#] ?$` |
 | `prompt` | Expression régulière d'une question à poser (mot de passe, code) | mot de passe, phrase de passe, code |
+| `expired` | Expression régulière d'un changement de mot de passe imposé : la session s'arrête sur « mot de passe expiré » au lieu de poser la question | `Current Password`, `(current) … password`, `password expired`, `New password:`… |
 | `escape` | Caractère d'échappement du `ssh` du premier saut, `none` s'il n'en a pas | `~` |
 | `open_timeout` | Délai d'ouverture d'une session, en secondes, hors saisie | `120` |
 | `spare` | Sessions ouvertes d'avance jusqu'à l'invite finale | `2` |
