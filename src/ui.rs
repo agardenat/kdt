@@ -12187,9 +12187,12 @@ pub async fn run(mut app: App, rebuild: impl Fn(Switch) -> App) -> Result<()> {
     // screen between the two would flash the shell. It returns as soon as the cluster answers, so a
     // healthy connection only ever shows a frame or two.
     let ns_label = app.ns_scope.label();
-    let notice = config::invalid().map(|(file, err)| {
-        lang::fill(lang::active().msg_config_invalid, &[("file", &file.display().to_string()), ("err", &err)])
-    });
+    let notice = config::invalid()
+        .map(|(file, err)| lang::fill(lang::active().msg_config_invalid, &[("file", &file.display().to_string()), ("err", &err)]))
+        .into_iter()
+        .chain(config::warnings())
+        .collect::<Vec<_>>();
+    let notice = (!notice.is_empty()).then(|| notice.join(" — "));
     let target = crate::splash::Target {
         context: &app.context_label,
         cluster: &app.cluster_label,
@@ -30216,7 +30219,7 @@ mod palette_tests {
 
     #[test]
     fn a_context_is_found_by_any_part_of_its_name_exact_name_first() {
-        let ctxs: Vec<String> = ["dev-2", "arn:aws:eks:eu-west-3:123:cluster/Prod", "dev", "hz"]
+        let ctxs: Vec<String> = ["dev-2", "arn:aws:eks:eu-west-3:123:cluster/Prod", "dev", "lab"]
             .iter()
             .map(|s| s.to_string())
             .collect();

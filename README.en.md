@@ -726,6 +726,135 @@ sent to the API. Behind a multi-model proxy, declare the window of the **smalles
 The `hide_top_panel` key remembers the last fold of the top pane (`²`): it is rewritten on its own
 at every keypress, like `language`, and brings the interface back in the same state next session.
 
+### Personal layer
+
+`local/config.yaml`, next to the config file, is merged over it: the main file can be shared by a
+team and replaced at every update, the layer stays the person's own.
+
+- Mappings merged key by key; `~` removes a key.
+- Lists whose items all carry a `name` (`providers`, `jumps`, `secrets`) merged item by item; an
+  item tagged `!remove` is removed. Other lists are replaced.
+- An unreadable layer is ignored and reported; the main file is still read.
+- Once the `local/` directory exists, `language` and `hide_top_panel` are written there.
+
+```yaml
+language: en
+providers:
+  - name: openai
+    model: gpt-4o-mini
+jumps:
+  - !remove {name: dc2}
+  - name: lab
+    contexts: [lab]
+    then: [exec ssh -t -e none lab-01.example]
+```
+
+### Variables
+
+`${NAME}` in a value takes the value of the environment variable `NAME`, failing that the one in
+`secrets.env` next to the config file (`NAME=value` or `export NAME=value`, quotes optional, `#` at
+the start of a line for a comment). Substitution happens on values already parsed: a variable never
+brings YAML structure. `${NAME:-default}` makes a variable optional: `default` (empty for
+`${NAME:-}`) when it is unset, never reported. `$${` gives a literal `${`; any other `$` stays as
+is.
+
+- A value made only of variables that are all unset counts as an absent key: a `user: ${ACCOUNT}`
+  without `ACCOUNT` has the account asked, an empty `api_key` leaves the provider without a key.
+- Unset variables are named on the startup screen and in the footer at startup, never a value.
+- A `secrets.env` readable by other accounts is reported (`chmod 600`).
+
+```yaml
+providers:
+  - name: openai
+    base_url: https://api.openai.com/v1
+    api_key: ${OPENAI_KEY}
+```
+
+### Secrets
+
+A value `secret:<source>:<reference>[#<field>]` is read by a **secret source** when first used (an
+API key at the first request, a jump's account or password when the context is opened), kept in
+memory for the life of the process, never written nor logged.
+
+```yaml
+secrets:
+  - name: vault
+    template: my-vault
+    params: {addr: https://vault.example}
+providers:
+  - name: openai
+    api_key: secret:vault:team/ai#openai
+```
+
+A source is a `kind: secrets` template (see "Templates"):
+
+```yaml
+name: my-vault
+kind: secrets
+params:
+  addr: {type: string, required: true}
+secrets:
+  command: [my-secret-tool, get, "{{ref}}", "--field={{field}}"]
+  env: {TOOL_ADDR: "{{addr}}"}
+  timeout: 30
+  default_field: password
+  store: [my-secret-tool, put, "{{ref}}", "--field={{field}}"]
+  drop: [my-secret-tool, delete, "{{ref}}"]
+```
+
+- `command` runs without a shell; its standard output, minus the final newline, is the value.
+  `{{ref}}` and `{{field}}` are the two halves of the reference (`default_field` when it has no
+  `#`), `{{reference}}` the whole reference.
+- On failure, the message names the source, the reference and the last line of standard error,
+  never standard output.
+- `store` (optional) writes a value, received on standard input; `drop` (optional) deletes the
+  entry. A source that has them can keep what is typed for a jump (`remember`).
+
+### Templates
+
+A template is a `*.yaml` file in the `templates_dir` directory (default: `templates/` next to the
+config file, `~/` accepted). It names a parameterised block of configuration: the config file then
+only refers to it by `template` and `params`. An organisation can distribute its own templates this
+way.
+
+```yaml
+name: bastion-hop
+kind: jump
+params:
+  host: {type: string, required: true}
+  hops: {type: list, default: []}
+  sessions: {type: int, default: 12}
+jump:
+  command: [bastion-cli, connect, "{{host}}"]
+  then: ["exec ssh -t -e none -l %u {{hops}}"]
+  max_sessions: "{{sessions}}"
+```
+
+```yaml
+jumps:
+  - name: dc2
+    contexts: [prod-dc2]
+    template: bastion-hop
+    params: {host: jump-01, hops: [admin-02.dc2.example]}
+```
+
+- `kind`: `jump` (body under `jump:`, the keys of a `jumps` entry) or `secrets` (body under
+  `secrets:`, see "Secrets").
+- `params`: `type` among `string`, `list`, `int`, `bool`; `default`, `required`. An unknown
+  parameter, a required one missing, or one of the wrong type is an error.
+- `{{param}}` is replaced by the value; a string in a list that names a `list` parameter gives one
+  string per element (none for an empty list); a string that is only an integer or boolean
+  `{{param}}` takes its type. `{{template_dir}}` is the template's directory, absolute.
+- Keys written in the entry win over the template's.
+- An entry whose template cannot be applied is reported, and the jump refuses to open.
+
+A template makes kdt run commands: before reading one, kdt checks that the directory and each file
+belong to you, are not symbolic links and are writable by nobody else. If `/etc/kdt/allowed_signers`
+exists (owned by root, not writable by others), the directory must also sit in a git clone whose
+`HEAD` is signed by an SSH key of that file (`ssh-keygen` `allowed_signers` format, checked with
+`git verify-commit`), with no file modified, added or ignored. Otherwise no template is read, and
+the reason is shown.
+
 ### Jump hosts
 
 A cluster that only a jump host can see keeps its kubeconfig entry: the `jumps` key says how to get
@@ -758,13 +887,25 @@ jumps:
 | `open_timeout` | Time allowed to open a session, in seconds, typing excluded | `120` |
 | `spare` | Sessions opened ahead of time, up to the final prompt | `2` |
 | `max_sessions` | Sessions open at the same time | `12` |
+| `answers` | Answers taken from a secret: `match` (regular expression on the question), `secret`, `remember` (see **Answers**) | `[]` |
+| `remember_user` | Reference where the typed account is kept, and read back when `user` is absent | — |
+| `template`, `params` | Entry built from a `kind: jump` template (see "Templates") | — |
 
 - **One session per connection**: a terminal carries a single stream, so each TCP connection of the
   client uses one. Spare sessions make a new connection immediate; they are reopened in the
   background as they get used.
-- **Account**: a `%u` in a `then` line is replaced by `user`, or failing that by an account asked
-  once, in clear, in the opening window, before the first session. It only goes through if it has
-  the shape of an account name (letters, digits, `. _ @ -`), and stays in memory like the answers.
+- **Account**: a `%u` in a `then` line is replaced by `user` (a value or a `secret:` reference),
+  failing that by the one kept under `remember_user`, failing that by an account asked once, in
+  clear, in the opening window, before the first session; a typed account is written under
+  `remember_user`. It only goes through if it has the shape of an account name (letters, digits,
+  `. _ @ -`), and stays in memory like the answers. An unreadable reference has the account asked,
+  with the reason.
+- **Answers**: a question matched by `prompt` and by the `match` of an `answers` entry is filled
+  from `secret`, failing that from `remember`, failing that asked; what is typed is written under
+  `remember`. An answer followed by the same question is refused: it is not tried again, and a kept
+  answer that is refused is deleted (the source's `drop`). An unreadable secret has the question
+  asked, with the reason. A secret is never typed anywhere but in answer to a question: `then`
+  holds none.
 - **Questions**: a question matched by `prompt` (and the `%u` account) is asked in a kdt window,
   input hidden for a secret, when kdt starts or when the context is opened with `:ctx`; the window
   shows the hop being reached, never what the sessions print. The answer stays in memory for as long

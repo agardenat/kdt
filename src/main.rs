@@ -74,6 +74,16 @@ async fn main() -> Result<()> {
         glyphs::print_report()?;
         return Ok(());
     }
+    if args.check_config {
+        let (report, bad) = kdt::check::config_report();
+        print!("{report}");
+        std::process::exit(i32::from(bad));
+    }
+    if let Some(reference) = &args.check_secret {
+        let (report, bad) = kdt::check::secret_report(reference).await;
+        println!("{report}");
+        std::process::exit(i32::from(bad));
+    }
 
     let (client, api_url) = kdt::build_client(args.context.as_deref()).await?;
     let ns = match &args.namespace {

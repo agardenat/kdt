@@ -8,6 +8,32 @@ tag `v<version>` qui a déclenché sa publication.
 Les entrées jusqu'à la 1.24.0 incluse ont été reconstruites après coup depuis l'historique git :
 elles disent ce que chaque version a apporté, pas ce qui en avait été annoncé à l'époque.
 
+## [2.14.0] — 2026-12-04
+
+- **feat(config)** — le fichier de configuration peut ne plus contenir ni secret ni commande, et
+  être partagé :
+  - `${VAR}` dans une valeur, lue dans l'environnement puis dans `secrets.env` à côté du fichier,
+    `${VAR:-défaut}` pour une variable facultative ;
+    une valeur faite de variables absentes vaut clé absente (le compte est alors demandé), les
+    variables absentes et un `secrets.env` lisible par d'autres sont signalés au démarrage ;
+  - couche personnelle `local/config.yaml` fusionnée par-dessus (clé par clé, `~` retire, listes
+    à `name` fusionnées par nom, `!remove` retire un élément) ; `language` et `hide_top_panel` y
+    sont écrits dès que `local/` existe ;
+  - templates `kind: jump` et `kind: secrets` dans `templates_dir`, appelés par `template` et
+    `params` ; lus seulement s'ils appartiennent à la personne et ne sont inscriptibles par
+    personne d'autre, et, si `/etc/kdt/allowed_signers` existe, depuis un clone git au `HEAD`
+    signé par une de ses clés, sans fichier modifié ni ajouté.
+- **feat(secrets)** — références `secret:<source>:<référence>[#<champ>]` pour `api_key`, le compte
+  d'un rebond et ses réponses, lues par une commande de template à la première utilisation,
+  gardées en mémoire seulement ; une source avec `store`/`drop` retient ce qui est saisi.
+- **feat(jump)** — `answers` répond aux questions d'un rebond depuis un secret, puis depuis la
+  valeur retenue (`remember`), puis demande ; une réponse refusée n'est plus essayée et une valeur
+  retenue refusée est effacée. `user` accepte une référence, `remember_user` retient le compte
+  saisi. Sans rien de tout cela, compte et mot de passe sont demandés comme avant.
+- **feat(cli)** — `--check-config` montre la configuration telle que kdt la lit (couche,
+  variables, rebonds construits par leurs templates, sources), `--check-secret <référence>` lit une
+  référence et n'en donne que la longueur ; code de sortie non nul en cas de problème.
+
 ## [2.13.1] — 2026-11-24
 
 - **fix(jump)** — `kubectl --context kdt-<contexte>` ne tombe plus au timeout derrière un bastion

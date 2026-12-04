@@ -38,6 +38,10 @@ pub struct FileConfig {
     pub hide_top_panel: Option<bool>,
     // Contexts reached through a jump host: see `jump.rs`.
     pub jumps: Vec<crate::jump::JumpConfig>,
+    // Where the templates named by `jumps` and `secrets` are read: see `templates.rs`.
+    pub templates_dir: Option<String>,
+    // Sources the `secret:` references resolve against: see `secretref.rs`.
+    pub secrets: Vec<crate::secretref::SourceConfig>,
 }
 
 // Load the config file, falling back to defaults when it is missing or malformed
@@ -52,24 +56,149 @@ pub fn invalid() -> Option<(PathBuf, String)> {
     read().1
 }
 
-fn read() -> (FileConfig, Option<(PathBuf, String)>) {
+/// What the config file asks for and does not get, for the person to see: unset `${VAR}`, a
+/// `secrets.env` other accounts can read. Built in the active language.
+pub fn warnings() -> Vec<String> {
+    let st = crate::lang::active();
+    let secrets = secrets_path().display().to_string();
+    let mut missing = Vec::new();
+    let mut out = Vec::new();
+    for w in read().2 {
+        match w {
+            Warning::MissingVar(v) => missing.push(v),
+            Warning::SecretsOpen(p) => {
+                let p = p.display().to_string();
+                out.push(crate::lang::fill(st.msg_config_secrets_open, &[("file", &p)]));
+            }
+            Warning::Problem(e) => out.push(crate::lang::fill(st.msg_config_templates, &[("err", &e)])),
+        }
+    }
+    if !missing.is_empty() {
+        missing.sort();
+        missing.dedup();
+        let vars = missing.join(", ");
+        out.insert(0, crate::lang::fill(st.msg_config_var_missing, &[("vars", &vars), ("file", &secrets)]));
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Warning {
+    MissingVar(String),
+    SecretsOpen(PathBuf),
+    Problem(String),
+}
+
+fn read() -> (FileConfig, Option<(PathBuf, String)>, Vec<Warning>) {
     let path = config_path();
     migrate_json(&path);
     // A conversion that could not write leaves the JSON file in place: it is still read.
     let legacy = path.with_extension("json");
+    let local = local_path();
+    let overlay = std::fs::read_to_string(&local).ok();
     let (path, text) = match std::fs::read_to_string(&path) {
         Ok(s) => (path, s),
         Err(_) => match std::fs::read_to_string(&legacy) {
             Ok(s) if !is_json(&path) => (legacy, s),
-            _ => return (FileConfig::default(), None),
+            _ if overlay.is_some() => (path, String::new()),
+            _ => return (FileConfig::default(), None, Vec::new()),
         },
     };
-    match parse(&path, &text) {
-        Ok(cfg) => (cfg, None),
+    let (vars, mut warnings) = secrets_file();
+    let lookup = |name: &str| match std::env::var(name) {
+        Ok(v) if !v.is_empty() => Some(v),
+        _ => vars.get(name).filter(|v| !v.is_empty()).cloned(),
+    };
+    let dir = |d: PathBuf| Box::new(crate::templates::Dir::new(d)) as Box<dyn crate::templates::Source>;
+    let overlay = overlay.as_deref().map(|t| (local.as_path(), t));
+    match parse_with(&path, &text, overlay, &lookup, &dir) {
+        Ok(p) => {
+            warnings.extend(p.missing.into_iter().map(Warning::MissingVar));
+            let mut problems = p.problems;
+            problems.extend(crate::secretref::register(&p.cfg.secrets, &*p.templates));
+            problems.sort();
+            problems.dedup();
+            warnings.extend(problems.into_iter().map(Warning::Problem));
+            (p.cfg, None, warnings)
+        }
         Err(e) => {
             tracing::warn!(file = %path.display(), error = %e, "invalid config, falling back to defaults");
-            (FileConfig::default(), Some((path, e)))
+            (FileConfig::default(), Some((path, e)), warnings)
         }
+    }
+}
+
+/// The personal layer: `local/config.yaml` next to the config file, merged over it. The config
+/// file can then be one a team shares and replaces, and this one stays the person's own.
+pub fn local_path() -> PathBuf {
+    config_path().with_file_name("local").join("config.yaml")
+}
+
+const REMOVE_TAG: &str = "!remove";
+
+// The layer over the base: mappings key by key, `~` deletes a key, lists of items carrying a
+// `name` merged item by item (`!remove` on an item deletes it), any other list replaced.
+fn merge(base: serde_yaml::Value, over: serde_yaml::Value) -> serde_yaml::Value {
+    use serde_yaml::Value;
+    match (base, over) {
+        (Value::Mapping(mut b), Value::Mapping(o)) => {
+            for (k, v) in o {
+                match v {
+                    Value::Null => {
+                        b.remove(&k);
+                    }
+                    v => {
+                        let merged = match b.remove(&k) {
+                            Some(old) => merge(old, v),
+                            None => clean(v),
+                        };
+                        b.insert(k, merged);
+                    }
+                }
+            }
+            Value::Mapping(b)
+        }
+        (Value::Sequence(mut b), Value::Sequence(o)) if named(&b) && o.iter().all(|i| name_of(i).is_some()) => {
+            for item in o {
+                let id = name_of(&item).map(str::to_string);
+                let at = b.iter().position(|i| name_of(i).map(str::to_string) == id);
+                match (item, at) {
+                    (Value::Tagged(t), Some(j)) if t.tag == REMOVE_TAG => {
+                        b.remove(j);
+                    }
+                    (Value::Tagged(t), None) if t.tag == REMOVE_TAG => {}
+                    (item, Some(j)) => {
+                        let old = b.remove(j);
+                        b.insert(j, merge(old, item));
+                    }
+                    (item, None) => b.push(clean(item)),
+                }
+            }
+            Value::Sequence(b)
+        }
+        (_, over) => clean(over),
+    }
+}
+
+fn named(items: &[serde_yaml::Value]) -> bool {
+    items.iter().all(|i| name_of(i).is_some())
+}
+
+fn name_of(item: &serde_yaml::Value) -> Option<&str> {
+    let item = match item {
+        serde_yaml::Value::Tagged(t) => &t.value,
+        other => other,
+    };
+    item.get("name").and_then(serde_yaml::Value::as_str)
+}
+
+fn clean(v: serde_yaml::Value) -> serde_yaml::Value {
+    use serde_yaml::Value;
+    match v {
+        Value::Tagged(t) if t.tag == REMOVE_TAG => clean(t.value),
+        Value::Mapping(m) => Value::Mapping(m.into_iter().map(|(k, v)| (k, clean(v))).collect()),
+        Value::Sequence(s) => Value::Sequence(s.into_iter().map(clean).collect()),
+        other => other,
     }
 }
 
@@ -77,15 +206,195 @@ fn is_json(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "json")
 }
 
+#[cfg(test)]
 fn parse(path: &Path, text: &str) -> Result<FileConfig, String> {
-    if is_json(path) {
-        return serde_json::from_str(text).map_err(|e| e.to_string());
+    let none = |_: PathBuf| Box::new(crate::templates::tests::Fixed(Vec::new())) as Box<dyn crate::templates::Source>;
+    parse_with(path, text, None, &|_| None, &none).map(|p| p.cfg)
+}
+
+struct Parsed {
+    cfg: FileConfig,
+    // Variables found nowhere.
+    missing: Vec<String>,
+    // Jumps whose template could not be applied.
+    problems: Vec<String>,
+    templates: Box<dyn crate::templates::Source>,
+}
+
+// Parse, then substitute `${VAR}` in the string values of the tree, never in the raw text: a value
+// cannot bring YAML structure of its own. Then the jumps that name a template get its body.
+fn parse_with(
+    path: &Path,
+    text: &str,
+    overlay: Option<(&Path, &str)>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    templates: &dyn Fn(PathBuf) -> Box<dyn crate::templates::Source>,
+) -> Result<Parsed, String> {
+    let value: serde_yaml::Value = if is_json(path) {
+        let json: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        serde_yaml::to_value(json).map_err(|e| e.to_string())?
+    } else if text.trim().is_empty() {
+        // An empty YAML document is not a mapping: it means "nothing configured", not an error.
+        serde_yaml::Value::Mapping(Default::default())
+    } else {
+        serde_yaml::from_str(text).map_err(|e| e.to_string())?
+    };
+    let mut problems = Vec::new();
+    // An unreadable layer is set aside, said, and the base still read: the reverse would lose the
+    // shared settings for a typo in the personal ones.
+    let value = match overlay.filter(|(_, t)| !t.trim().is_empty()) {
+        Some((local, t)) => match serde_yaml::from_str::<serde_yaml::Value>(t) {
+            Ok(o @ serde_yaml::Value::Mapping(_)) => merge(value, o),
+            Ok(_) => {
+                problems.push(crate::lang::fill(crate::lang::active().msg_config_local_invalid, &[("file", &local.display().to_string()), ("err", "mapping")]));
+                value
+            }
+            Err(e) => {
+                problems.push(crate::lang::fill(crate::lang::active().msg_config_local_invalid, &[("file", &local.display().to_string()), ("err", &e.to_string())]));
+                value
+            }
+        },
+        None => value,
+    };
+    let mut missing = Vec::new();
+    let mut value = expand_tree(value, lookup, &mut missing);
+    let dir = match value.get("templates_dir").and_then(serde_yaml::Value::as_str) {
+        Some(d) => home_relative(d),
+        None => path.with_file_name("templates"),
+    };
+    let templates = templates(dir);
+    let failed = crate::templates::apply_jumps(&mut value, &*templates);
+    let mut cfg: FileConfig = serde_yaml::from_value(value).map_err(|e| e.to_string())?;
+    for (i, err) in failed {
+        if let Some(j) = cfg.jumps.get_mut(i) {
+            problems.push(format!("{}: {err}", j.name));
+            j.error = Some(err);
+        }
     }
-    // An empty YAML document is not a mapping: it means "nothing configured", not an error.
-    if text.trim().is_empty() {
-        return Ok(FileConfig::default());
+    Ok(Parsed { cfg, missing, problems, templates })
+}
+
+fn home_relative(p: &str) -> PathBuf {
+    match (p.strip_prefix("~/"), std::env::var("HOME")) {
+        (Some(rest), Ok(home)) => PathBuf::from(home).join(rest),
+        _ => PathBuf::from(p),
     }
-    serde_yaml::from_str(text).map_err(|e| e.to_string())
+}
+
+fn expand_tree(value: serde_yaml::Value, lookup: &dyn Fn(&str) -> Option<String>, missing: &mut Vec<String>) -> serde_yaml::Value {
+    use serde_yaml::Value;
+    match value {
+        Value::String(s) => Value::String(expand(&s, lookup, missing)),
+        Value::Sequence(items) => Value::Sequence(items.into_iter().map(|v| expand_tree(v, lookup, missing)).collect()),
+        Value::Mapping(map) => Value::Mapping(
+            map.into_iter()
+                .filter_map(|(k, v)| {
+                    // A setting that was only variables, all of them unset, is no setting: absent,
+                    // so that what kdt asks for when it is absent is asked, not an empty value used,
+                    // and a setting with a default gets its default.
+                    let v = match v {
+                        Value::String(s) if !s.trim().is_empty() => match expand(&s, lookup, missing) {
+                            e if e.trim().is_empty() => return None,
+                            e => Value::String(e),
+                        },
+                        other => expand_tree(other, lookup, missing),
+                    };
+                    Some((k, v))
+                })
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+// `${NAME}` takes the variable's value, `${NAME:-default}` the default when it is unset, `$${` stays
+// a literal `${`; any other `$` is left alone, so regexes and shell lines keep theirs.
+fn expand(s: &str, lookup: &dyn Fn(&str) -> Option<String>, missing: &mut Vec<String>) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('$') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        if let Some(t) = tail.strip_prefix("$${") {
+            out.push_str("${");
+            rest = t;
+            continue;
+        }
+        let inner = tail.strip_prefix("${").and_then(|t| t.find('}').map(|end| &t[..end]));
+        // `${NAME:-default}`: an optional variable, its default taken as is, never reported.
+        let split = inner.map(|i| match i.split_once(":-") {
+            Some((n, d)) => (n, Some(d)),
+            None => (i, None),
+        });
+        match split.filter(|(n, _)| is_var_name(n)) {
+            Some((n, default)) => {
+                match (lookup(n), default) {
+                    (Some(v), _) => out.push_str(&v),
+                    (None, Some(d)) => out.push_str(d),
+                    (None, None) => missing.push(n.to_string()),
+                }
+                rest = &tail[inner.map_or(0, str::len) + 3..];
+            }
+            None => {
+                out.push('$');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_var_name(n: &str) -> bool {
+    let mut chars = n.chars();
+    chars.next().is_some_and(|c| c == '_' || c.is_ascii_alphabetic()) && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+/// `secrets.env`, next to the config file: the values `${VAR}` falls back on when the environment
+/// does not have them, so that the config file itself holds no secret.
+pub fn secrets_path() -> PathBuf {
+    config_path().with_file_name("secrets.env")
+}
+
+fn secrets_file() -> (std::collections::HashMap<String, String>, Vec<Warning>) {
+    let path = secrets_path();
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Default::default();
+    };
+    let mut warnings = Vec::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::metadata(&path).is_ok_and(|m| m.permissions().mode() & 0o077 != 0) {
+            warnings.push(Warning::SecretsOpen(path.clone()));
+        }
+    }
+    (parse_env(&text), warnings)
+}
+
+// `KEY=value` lines, `export` allowed, values optionally in single or double quotes, `#` lines
+// ignored: what a shell would source, without running it.
+fn parse_env(text: &str) -> std::collections::HashMap<String, String> {
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return None;
+            }
+            let line = line.strip_prefix("export ").map(str::trim_start).unwrap_or(line);
+            let (key, value) = line.split_once('=')?;
+            let key = key.trim();
+            if !is_var_name(key) {
+                return None;
+            }
+            let value = value.trim();
+            let value = [('"', '"'), ('\'', '\'')]
+                .iter()
+                .find_map(|(a, b)| value.strip_prefix(*a).and_then(|v| v.strip_suffix(*b)))
+                .unwrap_or(value);
+            Some((key.to_string(), value.to_string()))
+        })
+        .collect()
 }
 
 // Keys in the order a person reads them, at every level: what to talk to first, how after. Keys
@@ -94,6 +403,7 @@ const KEY_ORDER: &[&str] = &[
     "language", "active_provider", "providers", "critical_namespaces", "hide_top_panel", "jumps",
     "name", "contexts", "base_url", "api_key", "model", "context_window", "command", "then", "user",
     "encode", "connect", "ready", "prompt", "escape", "open_timeout", "spare", "max_sessions",
+    "template", "params", "answers", "match", "secret", "templates_dir", "secrets",
 ];
 
 fn reorder(value: serde_yaml::Value) -> serde_yaml::Value {
@@ -223,6 +533,17 @@ pub fn save_hide_top_panel(hidden: bool) {
 // our own code path. Changing the single key leaves the rest of the file byte-identical — in YAML
 // that includes the comments, which is why the edit is made on the line and not on a parsed tree.
 fn save_key(key: &str, value: serde_json::Value) {
+    // With a personal layer, a setting kdt saves goes there: the base may be a shared file that an
+    // update replaces.
+    let local = local_path();
+    if local.parent().is_some_and(Path::is_dir) {
+        let existing = std::fs::read_to_string(&local).unwrap_or_default();
+        match set_yaml_key(&existing, key, &value) {
+            Some(text) => write_preserving_mode(&local, text),
+            None => tracing::warn!(file = %local.display(), key, "config unreadable, setting not saved"),
+        }
+        return;
+    }
     let path = config_path();
     migrate_json(&path);
     let existing = std::fs::read_to_string(&path).ok();
@@ -345,6 +666,76 @@ mod tests {
         assert!(out.ends_with("hide_top_panel: true\n"));
         assert_eq!(set_yaml_key("", "language", &serde_json::json!("fr")).unwrap(), "language: fr\n");
         assert!(set_yaml_key("- a list\n", "language", &serde_json::json!("fr")).is_none());
+    }
+
+    fn vars(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: std::collections::HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        move |n: &str| map.get(n).cloned()
+    }
+
+    #[test]
+    fn variables_are_substituted_in_values_and_bring_no_yaml() {
+        let text = "providers:\n- name: p\n  api_key: ${KEY}\n  model: \"m-${KEY}\"\njumps:\n- name: j\n  contexts: [c]\n  then: ['cd $$HOME', 'echo $${X} $1']\n";
+        let lookup = vars(&[("KEY", "a: b\nlanguage: en")]);
+        let none = |_: PathBuf| Box::new(crate::templates::tests::Fixed(Vec::new())) as Box<dyn crate::templates::Source>;
+        let p = parse_with(Path::new("config.yaml"), text, None, &lookup, &none).unwrap();
+        let (cfg, missing) = (p.cfg, p.missing);
+        assert!(missing.is_empty());
+        assert_eq!(cfg.providers[0].api_key.as_deref(), Some("a: b\nlanguage: en"));
+        assert_eq!(cfg.providers[0].model.as_deref(), Some("m-a: b\nlanguage: en"));
+        assert_eq!(cfg.language, None);
+        assert_eq!(cfg.jumps[0].then, ["cd $$HOME", "echo ${X} $1"]);
+    }
+
+    #[test]
+    fn an_unset_variable_is_reported_and_its_setting_absent() {
+        let text = "jumps:\n- name: j\n  contexts: [c]\n  user: ${KDT_USER}\n  then: ['ssh -l %u ${HOST}']\nproviders:\n- name: p\n  api_key: '${A}${B}'\n";
+        let none = |_: PathBuf| Box::new(crate::templates::tests::Fixed(Vec::new())) as Box<dyn crate::templates::Source>;
+        let p = parse_with(Path::new("config.yaml"), text, None, &vars(&[]), &none).unwrap();
+        let (cfg, missing) = (p.cfg, p.missing);
+        assert_eq!(cfg.jumps[0].user, None, "asked, not an empty account");
+        assert_eq!(cfg.jumps[0].then, ["ssh -l %u "]);
+        assert_eq!(cfg.providers[0].api_key, None);
+        assert_eq!(missing, ["KDT_USER", "HOST", "A", "B"]);
+        let text = "language: '${L:-fr}'\nproviders:\n- name: p\n  api_key: 'x${OPT:-}|${K:-d}'\n";
+        let none = |_: PathBuf| Box::new(crate::templates::tests::Fixed(Vec::new())) as Box<dyn crate::templates::Source>;
+        let p = parse_with(Path::new("config.yaml"), text, None, &vars(&[("K", "k")]), &none).unwrap();
+        assert!(p.missing.is_empty(), "optional variables are never reported");
+        assert_eq!(p.cfg.language.as_deref(), Some("fr"));
+        assert_eq!(p.cfg.providers[0].api_key.as_deref(), Some("x|k"));
+    }
+
+    #[test]
+    fn a_secrets_file_reads_like_a_sourced_one() {
+        let env = parse_env("# keys\nexport A=1\nB = \"two words\"\nC='x=y'\n bad line\n1X=no\nD=\n");
+        assert_eq!(env.get("A").map(String::as_str), Some("1"));
+        assert_eq!(env.get("B").map(String::as_str), Some("two words"));
+        assert_eq!(env.get("C").map(String::as_str), Some("x=y"));
+        assert_eq!(env.get("D").map(String::as_str), Some(""));
+        assert!(!env.contains_key("1X"));
+        assert_eq!(env.len(), 4);
+    }
+
+    #[test]
+    fn the_personal_layer_merges_over_the_base() {
+        let base = "language: fr\ncritical_namespaces: [a, b]\nhide_top_panel: true\nproviders:\n- name: p\n  model: m\n  api_key: ${K}\n- name: q\njumps:\n- name: j\n  contexts: [c]\n  then: [x]\n- name: k\n  contexts: [d]\n  then: [y]\n";
+        let over = "language: en\ncritical_namespaces: [z]\nhide_top_panel: ~\nproviders:\n- name: p\n  model: n\n- !remove {name: q}\n- name: r\njumps:\n- !remove\n  name: k\n- name: lab\n  contexts: [lab]\n  then: [ssh lab]\n";
+        let none = |_: PathBuf| Box::new(crate::templates::tests::Fixed(Vec::new())) as Box<dyn crate::templates::Source>;
+        let p = parse_with(Path::new("config.yaml"), base, Some((Path::new("local/config.yaml"), over)), &vars(&[("K", "key")]), &none).unwrap();
+        let cfg = p.cfg;
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        assert_eq!(cfg.language.as_deref(), Some("en"));
+        assert_eq!(cfg.critical_namespaces, ["z"]);
+        assert_eq!(cfg.hide_top_panel, None);
+        let names: Vec<&str> = cfg.providers.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["p", "r"]);
+        assert_eq!(cfg.providers[0].model.as_deref(), Some("n"));
+        assert_eq!(cfg.providers[0].api_key.as_deref(), Some("key"), "kept from the base, variables substituted after the merge");
+        let jumps: Vec<&str> = cfg.jumps.iter().map(|j| j.name.as_str()).collect();
+        assert_eq!(jumps, ["j", "lab"]);
+        let bad = parse_with(Path::new("config.yaml"), base, Some((Path::new("local/config.yaml"), "language: [")), &vars(&[]), &none).unwrap();
+        assert_eq!(bad.cfg.language.as_deref(), Some("fr"), "a broken layer leaves the base");
+        assert_eq!(bad.problems.len(), 1);
     }
 
     #[test]

@@ -258,9 +258,11 @@ pub async fn stream_completion(
         .build()
         .map_err(|e| format!("client: {}", e))?;
 
+    // A `secret:` reference is read here, at the first request, not when the config is loaded.
+    let api_key = crate::secretref::reveal(&config.api_key).await?;
     let resp = client
         .post(&url)
-        .bearer_auth(&config.api_key)
+        .bearer_auth(&api_key)
         .json(&body)
         .send()
         .await

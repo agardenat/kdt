@@ -55,7 +55,7 @@
 //! échappés (`!` puis l'octet décalé de 0x40), et un relais `python3` les décode sur le dernier saut,
 //! à la place de `connect`. Le flux descendant reste brut : rien ne l'interprète en chemin.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -142,6 +142,37 @@ pub struct JumpConfig {
     /// proxy, so that `kubectl`, `helm`, `flux`… reach the cluster too.
     #[serde(default = "default_alias")]
     pub alias: bool,
+    /// Questions answered from a secret reference instead of the terminal.
+    #[serde(default)]
+    pub answers: Vec<Answer>,
+    /// Where the account typed on the terminal is kept, and read the next time `user` gives none.
+    #[serde(default)]
+    pub remember_user: Option<String>,
+    /// Why the entry could not be built from its template: the jump refuses to start.
+    #[serde(skip)]
+    pub error: Option<String>,
+}
+
+/// A question recognised by `prompt` and by `match`: answered from `secret` (a `secret:` reference,
+/// or the value itself), else from `remember`, else asked; what is typed then goes to `remember`,
+/// a reference to a writable source, and is deleted from there once refused.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Answer {
+    #[serde(rename = "match")]
+    pub pattern: String,
+    #[serde(default)]
+    pub secret: Option<String>,
+    #[serde(default)]
+    pub remember: Option<String>,
+}
+
+// Where the answer to a question came from: a refused one is not tried again, and a kept one is
+// deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Origin {
+    Secret,
+    Remember,
+    Typed,
 }
 
 impl JumpConfig {
@@ -303,6 +334,11 @@ struct Jump {
     token: String,
     listener: Mutex<Option<TcpListener>>,
     answers: Mutex<HashMap<String, String>>,
+    // `answers` of the config, their `match` compiled.
+    from_config: Vec<(Regex, Answer)>,
+    // Where each remembered answer came from, and the origins a question refused: not tried again.
+    origin: Mutex<HashMap<String, Origin>>,
+    refused: Mutex<HashSet<(String, Origin)>>,
     user: Mutex<Option<String>>,
     spares: Mutex<Vec<Session>>,
     opening: AtomicUsize,
@@ -324,6 +360,9 @@ struct Jump {
 impl Jump {
     async fn new(cfg: JumpConfig) -> Result<Self> {
         let bad = |err: String| anyhow!(lang::fill(lang::active().jump_bad_config, &[("name", &cfg.name), ("err", &err)]));
+        if let Some(e) = &cfg.error {
+            return Err(bad(e.clone()));
+        }
         if cfg.command.is_empty() && cfg.then.iter().all(|l| l.trim().is_empty()) {
             return Err(bad("command: [], then: []".to_string()));
         }
@@ -332,6 +371,11 @@ impl Jump {
         let local = cfg.command.is_empty();
         let ready = Regex::new(&cfg.ready).map_err(|e| bad(format!("ready: {e}")))?;
         let prompt = Regex::new(&cfg.prompt).map_err(|e| bad(format!("prompt: {e}")))?;
+        let answers = cfg
+            .answers
+            .iter()
+            .map(|a| Regex::new(&a.pattern).map(|r| (r, a.clone())).map_err(|e| bad(format!("answers: {e}"))))
+            .collect::<Result<Vec<_>>>()?;
         let escape = match cfg.escape.as_str() {
             _ if local => None,
             "" | "none" => None,
@@ -341,7 +385,7 @@ impl Jump {
         if !cfg.encode && (!cfg.connect.contains("%h") || !cfg.connect.contains("%p")) {
             return Err(bad(format!("connect: {}", cfg.connect)));
         }
-        if let Some(u) = cfg.user.as_deref().filter(|u| !is_account(u)) {
+        if let Some(u) = cfg.user.as_deref().filter(|u| !crate::secretref::is_ref(u) && !is_account(u)) {
             return Err(bad(format!("user: {u}")));
         }
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
@@ -351,6 +395,9 @@ impl Jump {
             cfg,
             ready,
             prompt,
+            from_config: answers,
+            origin: Mutex::new(HashMap::new()),
+            refused: Mutex::new(HashSet::new()),
             escape,
             addr,
             token: random_hex(16)?,
@@ -511,18 +558,36 @@ impl Jump {
     async fn account(&self, asker: Option<&Asker>) -> Result<String> {
         let st = lang::active();
         let name = self.cfg.name.as_str();
-        if let Some(u) = &self.cfg.user {
-            return Ok(u.clone());
-        }
         if let Some(u) = self.user.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             return Ok(u);
+        }
+        // A reference read, or the reason it could not be, shown with the question.
+        let mut prompt = st.jump_ask_user.to_string();
+        match &self.cfg.user {
+            Some(u) if crate::secretref::is_ref(u) => match crate::secretref::reveal(u).await {
+                Ok(u) if is_account(&u) => {
+                    *self.user.lock().unwrap_or_else(|e| e.into_inner()) = Some(u.clone());
+                    return Ok(u);
+                }
+                Ok(u) => prompt = lang::fill(st.jump_bad_user, &[("user", &u)]),
+                Err(e) => prompt = lang::fill(st.jump_secret_failed, &[("prompt", st.jump_ask_user), ("err", &e)]),
+            },
+            Some(u) => return Ok(u.clone()),
+            None => {}
+        }
+        if let Some(r) = self.cfg.remember_user.as_deref() {
+            if let Ok(u) = crate::secretref::reveal(r).await {
+                if is_account(&u) {
+                    *self.user.lock().unwrap_or_else(|e| e.into_inner()) = Some(u.clone());
+                    return Ok(u);
+                }
+            }
         }
         let Some(asker) = asker else {
             bail!(lang::fill(st.jump_needs_user, &[("name", name)]));
         };
         let cancelled = || anyhow!(lang::fill(st.jump_cancelled, &[("name", name)]));
         // It is typed into a remote shell: anything beyond an account name is refused.
-        let mut prompt = st.jump_ask_user.to_string();
         let user = loop {
             let typed = ask(asker, &prompt, false).await.ok_or_else(cancelled)?;
             let typed = typed.trim().to_string();
@@ -531,6 +596,11 @@ impl Jump {
             }
             prompt = lang::fill(st.jump_bad_user, &[("user", &typed)]);
         };
+        if let Some(r) = &self.cfg.remember_user {
+            if let Err(e) = crate::secretref::store(r, &user).await {
+                tracing::warn!(jump = %name, error = %e, "typed account not kept");
+            }
+        }
         *self.user.lock().unwrap_or_else(|e| e.into_inner()) = Some(user.clone());
         Ok(user)
     }
@@ -588,15 +658,63 @@ impl Jump {
                     Some(a) if !answered.contains(&key) => a,
                     _ => {
                         self.answers.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
-                        let Some(asker) = asker else {
-                            bail!(lang::fill(st.jump_needs_input, &[("name", name), ("prompt", &key)]));
+                        let rule = self.from_config.iter().find(|(r, _)| r.is_match(&key)).map(|(_, a)| a.clone());
+                        let remember = rule.as_ref().and_then(|a| a.remember.clone());
+                        // Asked again right after an answer: refused. Not tried again, and a kept
+                        // one is deleted.
+                        if answered.contains(&key) {
+                            let origin = self.origin.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+                            if let Some(o) = origin {
+                                self.refused.lock().unwrap_or_else(|e| e.into_inner()).insert((key.clone(), o));
+                                if let (Some(r), Origin::Remember | Origin::Typed) = (&remember, o) {
+                                    if let Err(e) = crate::secretref::forget(r).await {
+                                        tracing::warn!(jump = %name, error = %e, "refused answer not deleted");
+                                    }
+                                }
+                            }
+                        }
+                        let mut shown = key.clone();
+                        let mut found = None;
+                        let candidates = [(Origin::Secret, rule.as_ref().and_then(|a| a.secret.clone())), (Origin::Remember, remember.clone())];
+                        for (origin, reference) in candidates {
+                            let Some(reference) = reference else { continue };
+                            if self.refused.lock().unwrap_or_else(|e| e.into_inner()).contains(&(key.clone(), origin)) {
+                                continue;
+                            }
+                            let read = Instant::now();
+                            let revealed = crate::secretref::reveal(&reference).await;
+                            deadline += read.elapsed();
+                            match revealed {
+                                Ok(a) => {
+                                    found = Some((a, origin));
+                                    break;
+                                }
+                                // Nothing kept yet is the ordinary case, not worth a word.
+                                Err(e) if origin == Origin::Secret => shown = lang::fill(st.jump_secret_failed, &[("prompt", &key), ("err", &e)]),
+                                Err(_) => {}
+                            }
+                        }
+                        let (a, origin) = match found {
+                            Some(f) => f,
+                            None => {
+                                let Some(asker) = asker else {
+                                    bail!(lang::fill(st.jump_needs_input, &[("name", name), ("prompt", &shown)]));
+                                };
+                                let asked = Instant::now();
+                                let a = ask(asker, &shown, true)
+                                    .await
+                                    .ok_or_else(|| anyhow!(lang::fill(st.jump_cancelled, &[("name", name)])))?;
+                                deadline += asked.elapsed();
+                                if let Some(r) = &remember {
+                                    if let Err(e) = crate::secretref::store(r, &a).await {
+                                        tracing::warn!(jump = %name, error = %e, "typed answer not kept");
+                                    }
+                                }
+                                (a, Origin::Typed)
+                            }
                         };
-                        let asked = Instant::now();
-                        let a = ask(asker, &key, true)
-                            .await
-                            .ok_or_else(|| anyhow!(lang::fill(st.jump_cancelled, &[("name", name)])))?;
-                        deadline += asked.elapsed();
                         self.answers.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), a.clone());
+                        self.origin.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), origin);
                         a
                     }
                 };
@@ -1099,6 +1217,69 @@ impl Pty {
 
 #[cfg(test)]
 mod tests {
+    // A local jump whose hop is a fake login: `Password: ` until it gets `good`.
+    async fn login_jump(dir: &std::path::Path, answers: &str) -> Jump {
+        let script = dir.join("login.sh");
+        std::fs::write(&script, "n=0\nwhile [ $n -lt 4 ]; do printf 'Password: '; IFS= read -r p; [ \"$p\" = good ] && exec sh; n=$((n+1)); done\nexit 1\n").unwrap();
+        let yaml = format!("name: t\ncontexts: [t]\nthen: ['sh {}']\nopen_timeout: 20\nanswers: {answers}\n", script.display());
+        Jump::new(serde_yaml::from_str(&yaml).unwrap()).await.unwrap()
+    }
+
+    fn answering(reply: &'static str) -> (Asker, tokio::task::JoinHandle<usize>) {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let mut asked = 0;
+            while let Some(ev) = rx.recv().await {
+                if let JumpEvent::Ask { reply: r, .. } = ev {
+                    asked += 1;
+                    let _ = r.send(Some(reply.to_string()));
+                }
+            }
+            asked
+        });
+        (tx, task)
+    }
+
+    #[tokio::test]
+    async fn an_answer_comes_from_the_secret_then_what_was_kept_then_the_person() {
+        let _turn = crate::secretref::test_guard().await;
+        let dir = std::env::temp_dir().join(format!("kdt-jump-answers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.display().to_string();
+        let kept = crate::templates::tests::tpl(&format!("name: kept\nkind: secrets\nsecrets:\n  command: [cat, '{d}/{{{{ref}}}}.{{{{field}}}}']\n  store: [sh, -c, 'cat > \"$0\"', '{d}/{{{{ref}}}}.{{{{field}}}}']\n  drop: [sh, -c, 'rm -f \"$0\".*', '{d}/{{{{ref}}}}']\n"));
+        let declared = serde_yaml::from_str::<Vec<crate::secretref::SourceConfig>>("- {name: k, template: kept}").unwrap();
+        crate::secretref::register(&declared, &crate::templates::tests::Fixed(vec![kept]));
+        let file = dir.join("lbl.password");
+        let rule = "[{match: '(?i)password', secret: bad, remember: 'secret:k:lbl#password'}]";
+
+        // The secret is refused, nothing is kept: asked, and what is typed is kept.
+        let (asker, asked) = answering("good");
+        login_jump(&dir, rule).await.open(Some(&asker), false).await.unwrap();
+        drop(asker);
+        assert_eq!(asked.await.unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "good");
+
+        // The secret is refused, the kept answer works: nobody is asked.
+        login_jump(&dir, rule).await.open(None, false).await.unwrap();
+
+        // A kept answer refused is deleted, then asked.
+        let other = dir.join("other.password");
+        std::fs::write(&other, "stale").unwrap();
+        let rule = "[{match: '(?i)password', remember: 'secret:k:other#password'}]";
+        let (asker, asked) = answering("good");
+        login_jump(&dir, rule).await.open(Some(&asker), false).await.unwrap();
+        drop(asker);
+        assert_eq!(asked.await.unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "good");
+
+        // Without anything to answer from nor anybody to ask, the session fails instead of hanging.
+        std::fs::remove_file(&file).unwrap();
+        let err = login_jump(&dir, "[]").await.open(None, false).await.err().unwrap();
+        assert!(lang::reads_as(&err.to_string(), lang::active().jump_needs_input), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     fn esc(chunks: &[&[u8]]) -> Vec<u8> {

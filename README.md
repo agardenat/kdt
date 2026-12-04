@@ -738,6 +738,136 @@ déclarer la fenêtre du **plus petit** modèle atteignable.
 La clé `hide_top_panel` retient le dernier pli du panneau du haut (`²`) : elle est réécrite seule à
 chaque appui, comme `language`, et relit l'interface dans le même état à la session suivante.
 
+### Couche personnelle
+
+`local/config.yaml`, à côté du fichier de configuration, est fusionné par-dessus : le fichier
+principal peut être partagé par une équipe et remplacé à chaque mise à jour, la couche reste à la
+personne.
+
+- Mappings fusionnés clé par clé ; `~` retire une clé.
+- Listes d'éléments qui portent tous un `name` (`providers`, `jumps`, `secrets`) fusionnées élément
+  par élément ; un élément marqué `!remove` est retiré. Les autres listes sont remplacées.
+- Une couche illisible est ignorée et signalée ; le fichier principal reste lu.
+- Dès que le répertoire `local/` existe, `language` et `hide_top_panel` y sont écrits.
+
+```yaml
+language: en
+providers:
+  - name: openai
+    model: gpt-4o-mini
+jumps:
+  - !remove {name: dc2}
+  - name: lab
+    contexts: [lab]
+    then: [exec ssh -t -e none lab-01.example]
+```
+
+### Variables
+
+`${NOM}` dans une valeur prend la valeur de la variable d'environnement `NOM`, à défaut celle de
+`secrets.env` à côté du fichier de configuration (`NOM=valeur` ou `export NOM=valeur`, guillemets
+facultatifs, `#` en début de ligne pour un commentaire). La substitution se fait sur les valeurs déjà
+lues : une variable n'apporte jamais de structure YAML. `${NOM:-défaut}` rend une variable
+facultative : `défaut` (vide pour `${NOM:-}`) si elle est absente, jamais signalée. `$${` donne un
+`${` littéral ; les autres `$` restent tels quels.
+
+- Une valeur faite de variables toutes absentes vaut clé absente : un `user: ${ACCOUNT}` sans
+  `ACCOUNT` fait demander le compte, un `api_key` vide laisse le fournisseur sans clé.
+- Les variables absentes sont nommées sur la mire et dans le pied de page au démarrage, sans valeur.
+- Un `secrets.env` lisible par d'autres comptes est signalé (`chmod 600`).
+
+```yaml
+providers:
+  - name: openai
+    base_url: https://api.openai.com/v1
+    api_key: ${OPENAI_KEY}
+```
+
+### Secrets
+
+Une valeur `secret:<source>:<référence>[#<champ>]` est lue par une **source de secrets** à sa
+première utilisation (clé d'API à la première requête, compte ou mot de passe d'un rebond à
+l'ouverture du contexte), gardée en mémoire le temps du processus, jamais écrite ni journalisée.
+
+```yaml
+secrets:
+  - name: vault
+    template: my-vault
+    params: {addr: https://vault.example}
+providers:
+  - name: openai
+    api_key: secret:vault:team/ai#openai
+```
+
+Une source est un template `kind: secrets` (voir « Templates ») :
+
+```yaml
+name: my-vault
+kind: secrets
+params:
+  addr: {type: string, required: true}
+secrets:
+  command: [my-secret-tool, get, "{{ref}}", "--field={{field}}"]
+  env: {TOOL_ADDR: "{{addr}}"}
+  timeout: 30
+  default_field: password
+  store: [my-secret-tool, put, "{{ref}}", "--field={{field}}"]
+  drop: [my-secret-tool, delete, "{{ref}}"]
+```
+
+- `command` est lancé sans shell ; sa sortie standard, moins le saut de ligne final, est la valeur.
+  `{{ref}}` et `{{field}}` sont les deux moitiés de la référence (`default_field` si elle n'a pas de
+  `#`), `{{reference}}` la référence entière.
+- En cas d'échec, le message reprend la source, la référence et la dernière ligne de la sortie
+  d'erreur, jamais la sortie standard.
+- `store` (facultatif) écrit une valeur, reçue sur l'entrée standard ; `drop` (facultatif) efface
+  l'entrée. Une source qui les a peut retenir ce qui est saisi pour un rebond (`remember`).
+
+### Templates
+
+Un template est un fichier `*.yaml` du répertoire `templates_dir` (défaut : `templates/` à côté du
+fichier de configuration, `~/` accepté). Il donne un nom à un bloc de configuration paramétré : le
+fichier de configuration n'y fait plus référence que par `template` et `params`. Une organisation
+peut ainsi distribuer ses propres templates.
+
+```yaml
+name: bastion-hop
+kind: jump
+params:
+  host: {type: string, required: true}
+  hops: {type: list, default: []}
+  sessions: {type: int, default: 12}
+jump:
+  command: [bastion-cli, connect, "{{host}}"]
+  then: ["exec ssh -t -e none -l %u {{hops}}"]
+  max_sessions: "{{sessions}}"
+```
+
+```yaml
+jumps:
+  - name: dc2
+    contexts: [prod-dc2]
+    template: bastion-hop
+    params: {host: jump-01, hops: [admin-02.dc2.example]}
+```
+
+- `kind` : `jump` (corps sous `jump:`, les clés d'une entrée de `jumps`) ou `secrets` (corps sous
+  `secrets:`, voir « Secrets »).
+- `params` : `type` parmi `string`, `list`, `int`, `bool` ; `default`, `required`. Un paramètre
+  inconnu, absent alors que requis ou du mauvais type est une erreur.
+- `{{param}}` est remplacé par la valeur ; une chaîne d'une liste qui cite un paramètre `list` donne
+  une chaîne par élément (aucune pour une liste vide) ; une chaîne qui n'est qu'un `{{param}}` entier
+  ou booléen prend son type. `{{template_dir}}` est le répertoire du template, en absolu.
+- Les clés écrites dans l'entrée l'emportent sur celles du template.
+- Une entrée dont le template ne s'applique pas est signalée, et le rebond refuse de s'ouvrir.
+
+Un template fait lancer des commandes : avant d'en lire un, kdt vérifie que le répertoire et chaque
+fichier vous appartiennent, ne sont pas des liens symboliques et ne sont inscriptibles par personne
+d'autre. Si `/etc/kdt/allowed_signers` existe (appartenant à root, non inscriptible par d'autres),
+le répertoire doit en plus se trouver dans un clone git dont le `HEAD` est signé par une clé SSH de
+ce fichier (format `allowed_signers` de `ssh-keygen`, vérifié par `git verify-commit`), sans aucun
+fichier modifié, ajouté ou ignoré. Sinon aucun template n'est lu, et la raison est affichée.
+
 ### Rebonds
 
 Un cluster que seul un hôte de rebond voit garde son entrée dans le kubeconfig : la clé `jumps`
@@ -772,6 +902,9 @@ jumps:
 | `spare` | Sessions ouvertes d'avance jusqu'à l'invite finale | `2` |
 | `max_sessions` | Sessions ouvertes en même temps | `12` |
 | `alias` | Déclare `kdt-<contexte>` dans le kubeconfig le temps de la session | `true` |
+| `answers` | Réponses tirées d'un secret : `match` (expression régulière sur la question), `secret`, `remember` (voir **Réponses**) | `[]` |
+| `remember_user` | Référence où le compte saisi est retenu, et relu quand `user` est absent | — |
+| `template`, `params` | Entrée construite depuis un template `kind: jump` (voir « Templates ») | — |
 
 - **Une session par connexion** : un terminal ne porte qu'un flux, chaque connexion TCP du client en
   consomme une. Les sessions de réserve rendent une nouvelle connexion immédiate ; elles sont
@@ -794,10 +927,18 @@ jumps:
   commande isolée part sans attendre de login. Une connexion abandonnée pendant son attente ne
   coûte plus de session. Toutes comptent dans `max_sessions` : au plafond, une connexion attend
   qu'une session se libère, d'où un `max_sessions` plus large que le défaut pour s'en servir.
-- **Compte** : un `%u` dans une ligne de `then` est remplacé par `user`, ou à défaut par un compte
-  demandé une fois, en clair, dans la fenêtre d'ouverture, avant la première session. Il ne passe
-  que s'il a la forme d'un nom de compte (lettres, chiffres, `. _ @ -`), et reste en mémoire comme
-  les réponses.
+- **Compte** : un `%u` dans une ligne de `then` est remplacé par `user` (valeur ou référence
+  `secret:`), à défaut par celui retenu sous `remember_user`, à défaut par un compte demandé une
+  fois, en clair, dans la fenêtre d'ouverture, avant la première session ; un compte saisi est
+  écrit sous `remember_user`. Il ne passe que s'il a la forme d'un nom de compte (lettres,
+  chiffres, `. _ @ -`), et reste en mémoire comme les réponses. Une référence illisible fait
+  demander le compte, avec la raison.
+- **Réponses** : une question reconnue par `prompt` et par le `match` d'une entrée de `answers`
+  est remplie depuis `secret`, à défaut depuis `remember`, à défaut demandée ; ce qui est saisi est
+  écrit sous `remember`. Une réponse suivie de la même question est refusée : elle n'est plus
+  essayée, et une réponse retenue refusée est effacée (`drop` de la source). Un secret illisible
+  fait poser la question, avec la raison. Un secret n'est jamais tapé ailleurs qu'en réponse à une
+  question : `then` n'en contient pas.
 - **Questions** : une question reconnue par `prompt` (et le compte de `%u`) est posée dans une
   fenêtre de kdt, saisie masquée pour un secret, au lancement ou à l'ouverture du contexte par
   `:ctx` ; la fenêtre montre le saut en cours, jamais ce que les sessions affichent. La réponse
