@@ -740,9 +740,7 @@ chaque appui, comme `language`, et relit l'interface dans le même état à la s
 
 ### Couche personnelle
 
-`local/config.yaml`, à côté du fichier de configuration, est fusionné par-dessus : le fichier
-principal peut être partagé par une équipe et remplacé à chaque mise à jour, la couche reste à la
-personne.
+`local/config.yaml`, à côté du fichier de configuration, est fusionné par-dessus.
 
 - Mappings fusionnés clé par clé ; `~` retire une clé.
 - Listes d'éléments qui portent tous un `name` (`providers`, `jumps`, `secrets`) fusionnées élément
@@ -826,9 +824,8 @@ secrets:
 ### Templates
 
 Un template est un fichier `*.yaml` du répertoire `templates_dir` (défaut : `templates/` à côté du
-fichier de configuration, `~/` accepté). Il donne un nom à un bloc de configuration paramétré : le
-fichier de configuration n'y fait plus référence que par `template` et `params`. Une organisation
-peut ainsi distribuer ses propres templates.
+fichier de configuration, `~/` accepté) : un bloc de configuration paramétré, appelé par `template` et
+`params`. Des templates peuvent y être ajoutés.
 
 ```yaml
 name: bastion-hop
@@ -861,8 +858,7 @@ jumps:
 - Les clés écrites dans l'entrée l'emportent sur celles du template.
 - Une entrée dont le template ne s'applique pas est signalée, et le rebond refuse de s'ouvrir.
 
-Un template fait lancer des commandes : avant d'en lire un, kdt vérifie que le répertoire et chaque
-fichier vous appartiennent, ne sont pas des liens symboliques et ne sont inscriptibles par personne
+Avant de lire un template, kdt vérifie que le répertoire et chaque fichier vous appartiennent, ne sont pas des liens symboliques et ne sont inscriptibles par personne
 d'autre. Si `/etc/kdt/allowed_signers` existe (appartenant à root, non inscriptible par d'autres),
 le répertoire doit en plus se trouver dans un clone git dont le `HEAD` est signé par une clé SSH de
 ce fichier (format `allowed_signers` de `ssh-keygen`, vérifié par `git verify-commit`), sans aucun

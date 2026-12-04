@@ -728,8 +728,7 @@ at every keypress, like `language`, and brings the interface back in the same st
 
 ### Personal layer
 
-`local/config.yaml`, next to the config file, is merged over it: the main file can be shared by a
-team and replaced at every update, the layer stays the person's own.
+`local/config.yaml`, next to the config file, is merged over it.
 
 - Mappings merged key by key; `~` removes a key.
 - Lists whose items all carry a `name` (`providers`, `jumps`, `secrets`) merged item by item; an
@@ -813,9 +812,8 @@ secrets:
 ### Templates
 
 A template is a `*.yaml` file in the `templates_dir` directory (default: `templates/` next to the
-config file, `~/` accepted). It names a parameterised block of configuration: the config file then
-only refers to it by `template` and `params`. An organisation can distribute its own templates this
-way.
+config file, `~/` accepted): a parameterised block of configuration, called by `template` and
+`params`. Templates can be added there.
 
 ```yaml
 name: bastion-hop
@@ -848,8 +846,7 @@ jumps:
 - Keys written in the entry win over the template's.
 - An entry whose template cannot be applied is reported, and the jump refuses to open.
 
-A template makes kdt run commands: before reading one, kdt checks that the directory and each file
-belong to you, are not symbolic links and are writable by nobody else. If `/etc/kdt/allowed_signers`
+Before reading a template, kdt checks that the directory and each file belong to you, are not symbolic links and are writable by nobody else. If `/etc/kdt/allowed_signers`
 exists (owned by root, not writable by others), the directory must also sit in a git clone whose
 `HEAD` is signed by an SSH key of that file (`ssh-keygen` `allowed_signers` format, checked with
 `git verify-commit`), with no file modified, added or ignored. Otherwise no template is read, and
