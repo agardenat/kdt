@@ -62,10 +62,11 @@ kdt [OPTIONS]
 |---|---|---|
 | `-n, --namespace <NS>` | Namespace(s) à surveiller, séparés par des virgules | tous |
 | `-A, --all-namespaces` | Tous les namespaces | — |
-| `--context <CTX>` | Contexte kubeconfig | contexte courant |
+| `--context <CTX>` | Contexte kubeconfig ; un `kdt-<contexte>` ouvre son contexte d'origine | contexte courant |
 | `--buffer-size <N>` | Taille du buffer d'évènements | `5000` |
 
-La connexion utilise le kubeconfig standard, `proxy-url` compris. Quand le DNS renvoie à la fois
+La connexion utilise le kubeconfig standard, `proxy-url` compris, et celui de kdt s'il est
+configuré (voir « Kubeconfig de kdt »). Quand le DNS renvoie à la fois
 de l'IPv4 et de l'IPv6 pour l'API server, l'IPv4 est essayée d'abord. L'application démarre sur la
 vue évènements.
 
@@ -133,13 +134,14 @@ portée choisit les lignes affichées, pas ce qui est lu (voir la vue RBAC).
 | `ctx [contexte]` | `context`, `cluster`, `kubectx` | Changer de contexte kubeconfig (voir ci-dessous) |
 | `quit` | `q` | Quitter |
 
-`:ctx` sans argument liste les contextes du kubeconfig (`KUBECONFIG` fusionné comme kubectl) ; la
+`:ctx` sans argument liste les contextes du kubeconfig (`KUBECONFIG` fusionné comme kubectl),
+précédés de ceux du kubeconfig de kdt s'il est configuré ; la
 complétion cherche le texte tapé n'importe où dans le nom, ce qui permet de viser un ARN EKS par sa
 fin. Le contexte choisi passe par l'écran de connexion du démarrage, la session en cours restant
 intacte derrière : `q` y revient, `Entrée` entre quand même dans un cluster injoignable. Une fois
 le changement fait, kdt repart sur la vue évènements de tous les namespaces du nouveau cluster ;
-les port-forwards ouverts sont fermés. Le kubeconfig lui-même n'est pas modifié (le contexte
-courant de kubectl reste le même), et `E` (shell) vise le contexte affiché.
+les port-forwards ouverts sont fermés. Le contexte courant de kubectl suit (voir « Contexte
+`kdt-<contexte>` »), et `E` (shell) vise le contexte affiché.
 
 ## Raccourcis
 
@@ -864,6 +866,56 @@ le répertoire doit en plus se trouver dans un clone git dont le `HEAD` est sign
 ce fichier (format `allowed_signers` de `ssh-keygen`, vérifié par `git verify-commit`), sans aucun
 fichier modifié, ajouté ou ignoré. Sinon aucun template n'est lu, et la raison est affichée.
 
+### Kubeconfig de kdt
+
+La clé `kubeconfig` donne à kdt un kubeconfig à lui, lu avant le kubeconfig standard (`KUBECONFIG`,
+sinon `~/.kube/config`), qui n'est jamais remplacé.
+
+```yaml
+kubeconfig:
+  source: secret:vault:team/kube#kubeconfig
+```
+
+| Clé | Rôle | Défaut |
+|---|---|---|
+| `path` | Fichier de kdt, `~/` accepté ; refusé si c'est le kubeconfig standard | `kubeconfig` à côté du fichier de configuration |
+| `source` | Référence `secret:` (voir « Secrets ») relue à chaque démarrage : YAML ou base64 | — |
+
+- Au démarrage, la source est lue, vérifiée (au moins un contexte) et écrite dans `path` (600) si
+  elle a changé. Une source illisible, ou muette 5 s, laisse la copie précédente en service, avec la
+  raison sur la mire et dans le pied de page. Sans copie, l'attente est celle de la source.
+- Un contexte est cherché dans le fichier de kdt, puis dans le kubeconfig standard, et lu entièrement
+  dans celui qui le déclare : deux users de même nom ne se mélangent pas.
+- Sans `--context`, le contexte ouvert est le contexte courant du kubeconfig standard, à défaut celui
+  du fichier de kdt.
+
+### Contexte `kdt-<contexte>`
+
+Tant que kdt tourne, le kubeconfig standard déclare `kdt-<contexte>` et en fait le contexte courant :
+`kubectl get pods`, `helm`, `flux`… lancés depuis un autre terminal visent le cluster affiché. Le nom
+est dans le bandeau (`kubectl kdt-prod-dc2`).
+
+| `kube_context` | Effet |
+|---|---|
+| `current` (défaut) | `kdt-<contexte>` déclaré et contexte courant |
+| `declared` | déclaré, contexte courant inchangé (`kubectl --context kdt-<contexte>`) |
+| `none` | rien n'est écrit |
+
+- **Fichier** : le premier de `KUBECONFIG` qui existe, sinon `~/.kube/config`, créé (600) s'il manque.
+  Il est réécrit sous le verrou `<fichier>.lock` de kubectl ; comme avec `kubectl config`, ses
+  commentaires sont perdus.
+- **Contenu** : le cluster d'origine est recopié. Le user est référencé s'il vient du kubeconfig
+  standard ; il est recopié s'il vient du fichier de kdt, et le kubeconfig est alors fermé aux autres
+  comptes.
+- **Propriété** : les entrées portent une extension `kdt` (pid du processus) et kdt ne touche qu'à
+  celles-là. Une deuxième instance sur le même contexte prend `kdt-<contexte>-2`, et ainsi de suite ;
+  un nom déjà pris par une entrée sans cette marque est laissé tel quel.
+- **Retrait** : en quittant, au `:ctx`, sur `SIGTERM` et à la fermeture du terminal ; après un
+  `kill -9`, à la prochaine écriture de kdt. Le contexte courant d'avant est rendu, sauf si un autre a
+  été choisi entre-temps. Avec plusieurs instances, la dernière ouverte l'emporte et chaque sortie rend
+  la main à la précédente.
+- Les `kdt-…` ne sont pas proposés par `:ctx`.
+
 ### Rebonds
 
 Un cluster que seul un hôte de rebond voit garde son entrée dans le kubeconfig : la clé `jumps`
@@ -898,7 +950,7 @@ jumps:
 | `open_timeout` | Délai d'ouverture d'une session, en secondes, hors saisie | `120` |
 | `spare` | Sessions ouvertes d'avance jusqu'à l'invite finale | `2` |
 | `max_sessions` | Sessions ouvertes en même temps | `12` |
-| `alias` | Déclare `kdt-<contexte>` dans le kubeconfig le temps de la session | `true` |
+| `alias` | `false` : pas de `kdt-<contexte>` pour les contextes de ce rebond | `true` |
 | `answers` | Réponses tirées d'un secret : `match` (expression régulière sur la question), `secret`, `remember` (voir **Réponses**) | `[]` |
 | `remember_user` | Référence où le compte saisi est retenu, et relu quand `user` est absent | — |
 | `template`, `params` | Entrée construite depuis un template `kind: jump` (voir « Templates ») | — |
@@ -906,17 +958,8 @@ jumps:
 - **Une session par connexion** : un terminal ne porte qu'un flux, chaque connexion TCP du client en
   consomme une. Les sessions de réserve rendent une nouvelle connexion immédiate ; elles sont
   réouvertes en tâche de fond à mesure qu'elles servent.
-- **Contexte `kdt-<contexte>`** : tant que kdt tourne sur un contexte à rebond, le kubeconfig
-  déclare `kdt-<contexte>`, qui passe par le même proxy (`proxy-url`) ; `kubectl --context
-  kdt-prod-dc2 get pods`, `helm`, `flux`… joignent alors le cluster depuis un autre terminal. Son
-  nom est affiché dans le bandeau (`kubectl kdt-prod-dc2`). Le cluster d'origine y est recopié avec
-  le `proxy-url`, le user est celui du contexte d'origine (référencé, pas recopié). Les entrées sont
-  écrites dans le fichier qui déclare le contexte d'origine, sous le verrou `<fichier>.lock` de
-  kubectl, et portent une extension `kdt` (pid du processus) : kdt ne touche qu'à celles-là. Une
-  deuxième instance sur le même contexte prend `kdt-<contexte>-2`, et ainsi de suite ; un nom déjà
-  pris par une entrée sans cette marque est laissé tel quel. Les entrées sont retirées en quittant,
-  au `:ctx`, sur `SIGTERM` et à la fermeture du terminal ; celles d'un kdt tué (`kill -9`) le sont
-  à la prochaine écriture. Les `kdt-…` ne sont pas proposés par `:ctx`.
+- **Contexte `kdt-<contexte>`** : celui d'un contexte à rebond passe par le même proxy (`proxy-url`) ;
+  voir « Contexte `kdt-<contexte>` ».
 - **Priorité aux commandes** : les sessions s'ouvrent une à une, et un login de bastion peut
   prendre plusieurs secondes ; kdt seul en réclame une dizaine en démarrant. Les connexions de
   `kdt-<contexte>` et de `E` passent devant les siennes, et deux sessions d'avance leur sont

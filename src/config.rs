@@ -42,6 +42,10 @@ pub struct FileConfig {
     pub templates_dir: Option<String>,
     // Sources the `secret:` references resolve against: see `secretref.rs`.
     pub secrets: Vec<crate::secretref::SourceConfig>,
+    // A kubeconfig of kdt's own, read before the standard one: see `kubeconfig.rs`.
+    pub kubeconfig: Option<crate::kubeconfig::Settings>,
+    // What the standard kubeconfig says of the context on screen: see `ctxalias.rs`.
+    pub kube_context: crate::kubeconfig::KubeContext,
 }
 
 // Load the config file, falling back to defaults when it is missing or malformed
@@ -274,7 +278,7 @@ fn parse_with(
     Ok(Parsed { cfg, missing, problems, templates })
 }
 
-fn home_relative(p: &str) -> PathBuf {
+pub(crate) fn home_relative(p: &str) -> PathBuf {
     match (p.strip_prefix("~/"), std::env::var("HOME")) {
         (Some(rest), Ok(home)) => PathBuf::from(home).join(rest),
         _ => PathBuf::from(p),
@@ -403,7 +407,8 @@ const KEY_ORDER: &[&str] = &[
     "language", "active_provider", "providers", "critical_namespaces", "hide_top_panel", "jumps",
     "name", "contexts", "base_url", "api_key", "model", "context_window", "command", "then", "user",
     "encode", "connect", "ready", "prompt", "escape", "open_timeout", "spare", "max_sessions",
-    "template", "params", "answers", "match", "secret", "templates_dir", "secrets",
+    "template", "params", "answers", "match", "secret", "templates_dir", "secrets", "kubeconfig",
+    "kube_context",
 ];
 
 fn reorder(value: serde_yaml::Value) -> serde_yaml::Value {

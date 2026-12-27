@@ -3,6 +3,7 @@
 //! est dite présente, une référence est montrée telle qu'écrite, un secret lu l'est par sa longueur.
 
 use crate::config::{self, FileConfig};
+use crate::kubeconfig::{self, Synced};
 use crate::lang;
 
 fn shown(path: &std::path::Path) -> String {
@@ -31,7 +32,7 @@ fn key_state(v: &Option<String>) -> String {
 }
 
 /// The report, and whether anything is wrong.
-pub fn config_report() -> (String, bool) {
+pub async fn config_report() -> (String, bool) {
     let st = lang::active();
     let cfg: FileConfig = config::load();
     let mut problems: Vec<String> = config::invalid()
@@ -39,6 +40,8 @@ pub fn config_report() -> (String, bool) {
         .into_iter()
         .collect();
     problems.extend(config::warnings());
+    let synced = kubeconfig::sync(&cfg).await;
+    problems.extend(kubeconfig::notice());
     let mut out = String::new();
     let mut line = |s: String| {
         out.push_str(&s);
@@ -47,6 +50,20 @@ pub fn config_report() -> (String, bool) {
     line(format!("config         {}", presence(&config::config_path())));
     line(format!("local          {}", presence(&config::local_path())));
     line(format!("secrets.env    {}", presence(&config::secrets_path())));
+    match &synced {
+        Synced::Off => {}
+        Synced::Ready { file, contexts, updated } => {
+            let mut what = lang::fill(st.chk_contexts, &[("n", &contexts.to_string())]);
+            if *updated {
+                what = format!("{what}, {}", st.chk_updated);
+            }
+            line(format!("kubeconfig     {}  {what}", shown(file)));
+        }
+        Synced::Failed { file, .. } => line(format!("kubeconfig     {}", presence(file))),
+    }
+    if let Some(s) = cfg.kubeconfig.as_ref().and_then(|k| k.source.as_ref()) {
+        line(format!("  source       {s}"));
+    }
     if let Some(d) = &cfg.templates_dir {
         line(format!("templates_dir  {d}"));
     }

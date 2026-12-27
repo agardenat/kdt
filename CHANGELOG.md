@@ -8,6 +8,22 @@ tag `v<version>` qui a déclenché sa publication.
 Les entrées jusqu'à la 1.24.0 incluse ont été reconstruites après coup depuis l'historique git :
 elles disent ce que chaque version a apporté, pas ce qui en avait été annoncé à l'époque.
 
+## [2.15.0] — 2026-12-27
+
+- **feat(kubeconfig)** — clé `kubeconfig` : kdt peut avoir un kubeconfig à lui, relu à chaque
+  démarrage depuis une référence `secret:` (YAML ou base64) et lu avant le kubeconfig standard, qui
+  n'est jamais remplacé. Une source injoignable laisse la copie précédente en service et le dit.
+  `--check-config` lit aussi la source et donne le nombre de contextes.
+- **feat(ctx)** — `kdt-<contexte>` est déclaré pour **tout** contexte ouvert, plus seulement derrière
+  un rebond, et devient le contexte courant de kubectl le temps de la session ; le précédent est rendu
+  à la sortie. Un user qui ne vient que du kubeconfig de kdt est recopié le temps de la session.
+  Clé `kube_context` : `current` (défaut), `declared` (contexte courant inchangé) ou `none`.
+  - l'entrée est écrite dans le premier fichier de `KUBECONFIG` qui existe, sinon `~/.kube/config`,
+    créé s'il manque ;
+  - `kdt` lancé sur un `kdt-<contexte>` (contexte courant ou `--context`) ouvre le contexte d'origine.
+- **fix(exec)** — `E` nomme toujours son contexte à `kubectl`, même quand kdt a été lancé sans
+  `--context` : le shell ne suit plus un contexte courant changé entre-temps.
+
 ## [2.14.1] — 2026-12-04
 
 - **fix(jump)** — un mot de passe expiré n'est plus présenté comme une question de plus : quand le

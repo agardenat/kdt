@@ -83,9 +83,12 @@ pub async fn run(target: &Target, context: Option<&str>) -> Result<(), String> {
     cmd.args(&args);
     // A cluster behind a jump host is only reachable through kdt's own proxy: kubectl is pointed at
     // it the standard way, which it honours as long as the kubeconfig gives no `proxy-url`.
-    let ctx = context.map(String::from).or_else(crate::current_context);
-    if let Some(url) = ctx.as_deref().and_then(crate::jump::proxy_url_for) {
+    if let Some(url) = context.and_then(crate::jump::proxy_url_for) {
         cmd.env("HTTPS_PROXY", &url).env("https_proxy", &url).env_remove("NO_PROXY").env_remove("no_proxy");
+    }
+    // kubectl does not read kdt's own kubeconfig, where this context may be the only one declared.
+    if let Some((_, Some(own))) = context.and_then(crate::kubeconfig::lookup) {
+        cmd.env("KUBECONFIG", own);
     }
     let status = cmd
         .status()

@@ -13,7 +13,7 @@ use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
 use kdt::nsscope::NsScope;
-use kdt::{ai, cli, config, events, glyphs, lang, ui};
+use kdt::{ai, cli, config, events, glyphs, kubeconfig, lang, ui};
 
 // Resolve the log file path: explicit env var, then XDG state dir, HOME, finally /tmp.
 fn log_file_path() -> PathBuf {
@@ -75,7 +75,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     if args.check_config {
-        let (report, bad) = kdt::check::config_report();
+        let (report, bad) = kdt::check::config_report().await;
         print!("{report}");
         std::process::exit(i32::from(bad));
     }
@@ -85,12 +85,16 @@ async fn main() -> Result<()> {
         std::process::exit(i32::from(bad));
     }
 
-    let (client, api_url) = kdt::build_client(args.context.as_deref()).await?;
+    // Resolved once and named everywhere after: the current context moves as kdt instances open and
+    // close, and what this session shells out to must keep to its own cluster.
+    kubeconfig::sync(&file_config).await;
+    let context = kubeconfig::resolve(args.context.as_deref());
+    let (client, api_url) = kdt::build_client(context.as_deref()).await?;
     let ns = match &args.namespace {
         Some(n) if !args.all_namespaces => NsScope::parse(n),
         _ => NsScope::All,
     };
-    let app = new_app(client, api_url, args.context.clone(), ns, args.buffer_size, file_config);
+    let app = new_app(client, api_url, context, ns, args.buffer_size, file_config);
 
     // A namespace belongs to the cluster it was typed for: the next context opens on all of them.
     // The config file is read again because `L` writes the language to it during the session.

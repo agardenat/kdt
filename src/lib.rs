@@ -45,6 +45,7 @@ pub mod hooks;
 pub mod identity;
 pub mod jump;
 pub mod k8ssandra;
+pub mod kubeconfig;
 pub mod kyverno;
 pub mod lang;
 pub mod mgmtapi;
@@ -92,30 +93,25 @@ use kube::Client;
 /// Rend aussi l'URL de l'apiserver, qui est ce qui rend un mauvais contexte évident.
 pub async fn build_client(context: Option<&str>) -> Result<(Client, String)> {
     use kube::config::{Config, KubeConfigOptions};
-    let config = match context {
-        Some(ctx) => {
-            let opts = KubeConfigOptions {
-                context: Some(ctx.to_string()),
-                ..KubeConfigOptions::default()
-            };
-            Config::from_kubeconfig(&opts).await?
-        }
-        None => Config::infer().await?,
+    let name = kubeconfig::resolve(context);
+    let options = KubeConfigOptions { context: name.clone(), ..KubeConfigOptions::default() };
+    let config = match name.as_deref().and_then(kubeconfig::lookup) {
+        Some((k, _)) => Config::from_custom_kubeconfig(k, &options).await?,
+        // Unknown name: kube's own error says so.
+        None if context.is_some() => Config::from_kubeconfig(&options).await?,
+        None => Config::infer().await.map_err(|e| match kubeconfig::contexts() {
+            known if known.is_empty() => anyhow::Error::from(e),
+            known => anyhow::anyhow!(lang::fill(lang::active().msg_ctx_none_current, &[("contexts", &known.join(", "))])),
+        })?,
     };
     let url = config.cluster_url.to_string();
     // A context behind a jump host keeps its kubeconfig entry: only the way there changes.
     let jumps = config::load().jumps;
-    let name = context.map(String::from).or_else(current_context);
     if let Some(jump) = name.as_deref().and_then(|c| jump::for_context(&jumps, c)) {
         let proxy = jump::proxy(jump).await?;
         return Ok((connect::build_via(config, &proxy)?, url));
     }
     Ok((connect::build(config)?, url))
-}
-
-/// Le contexte courant du kubeconfig, celui qu'on utilise sans `--context`.
-pub fn current_context() -> Option<String> {
-    kube::config::Kubeconfig::read().ok()?.current_context
 }
 
 /// Les libellés (contexte, cluster) affichés dans le bandeau, lus dans le kubeconfig.
@@ -124,13 +120,9 @@ pub fn current_context() -> Option<String> {
 /// serait moins utile qu'un bandeau approximatif, et le nom du contexte est ce que la personne a
 /// tapé.
 pub fn resolve_context_labels(explicit: Option<&str>) -> (String, String) {
-    use kube::config::Kubeconfig;
-    let kc = Kubeconfig::read().ok();
-    let ctx_name = explicit
-        .map(String::from)
-        .or_else(|| kc.as_ref().and_then(|k| k.current_context.clone()))
-        .unwrap_or_else(|| "default".to_string());
-    let cluster = kc
+    let ctx_name = kubeconfig::resolve(explicit).unwrap_or_else(|| "default".to_string());
+    let cluster = kubeconfig::lookup(&ctx_name)
+        .map(|(k, _)| k)
         .as_ref()
         .and_then(|k| k.contexts.iter().find(|c| c.name == ctx_name))
         .and_then(|c| c.context.as_ref())
@@ -140,12 +132,11 @@ pub fn resolve_context_labels(explicit: Option<&str>) -> (String, String) {
     (ctx_name, cluster)
 }
 
-/// Les contextes que le kubeconfig déclare, dans son ordre — `KUBECONFIG` fusionné comme le fait
-/// kubectl. Vide si rien n'est lisible : le TUI n'a alors rien à proposer, sans que ce soit une
-/// erreur (un pod dans le cluster n'a pas de kubeconfig du tout). Les `kdt-…` des sessions en
-/// cours n'y sont pas : y entrer empilerait un rebond sur un rebond.
+/// Les contextes à proposer : ceux du fichier propre à kdt s'il en a un, puis ceux du kubeconfig
+/// standard — `KUBECONFIG` fusionné comme le fait kubectl. Vide si rien n'est lisible : le TUI n'a
+/// alors rien à proposer, sans que ce soit une erreur (un pod dans le cluster n'a pas de kubeconfig
+/// du tout). Les `kdt-…` des sessions en cours n'y sont pas : y entrer empilerait un alias sur un
+/// alias.
 pub fn kube_contexts() -> Vec<String> {
-    kube::config::Kubeconfig::read()
-        .map(|k| k.contexts.into_iter().filter(|c| !ctxalias::is_alias(c)).map(|c| c.name).collect())
-        .unwrap_or_default()
+    kubeconfig::contexts()
 }

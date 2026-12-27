@@ -48,6 +48,7 @@ use crate::diagnostic::{
 };
 use crate::edit::{self, new_edit_state, Diff as EditDiff, Reason as EdReason, SharedEdit};
 use crate::clip;
+use crate::kubeconfig::KubeContext;
 use crate::extract::{new_extract_state, run_full_extract, SharedExtract};
 use crate::flux::{
     build_flux_tree, controller_for_kind, fetch_flux, fetch_inventory, flux_tree_uid, new_flux_state,
@@ -1911,8 +1912,8 @@ pub struct App {
     node_op_status: SharedReconcile,
     // Set when `E` asks for a shell: honoured by the run loop, for the same reason as the editor.
     pending_exec: Option<crate::exec::Target>,
-    // The `--context` kdt was started with, passed on to `kubectl exec` so the shell lands in the
-    // cluster on screen rather than in whatever the kubeconfig currently points at.
+    // The context on screen, passed on to `kubectl exec` so the shell lands there rather than in
+    // whatever the kubeconfig currently points at. `None` only without a kubeconfig, in a pod.
     kube_context: Option<String>,
     // The kubeconfig's contexts, for the `:ctx` completion. Re-read each time the palette opens, so
     // a context added from another shell shows up without restarting.
@@ -1921,8 +1922,8 @@ pub struct App {
     // screen before this session can be replaced by one on the other cluster.
     pending_context: Option<String>,
     cluster_info_handle: Option<JoinHandle<()>>,
-    // The `kdt-<context>` this session declared in the kubeconfig, for a context behind a jump:
-    // dropping it takes it out again.
+    // The `kdt-<context>` this session declared in the kubeconfig: dropping it takes it out again
+    // and gives the current context back.
     kube_alias: Option<crate::ctxalias::Alias>,
 }
 
@@ -2274,18 +2275,32 @@ impl App {
         }
     }
 
-    // A context behind a jump is declared for the other tools as `kdt-<context>`, through the same
-    // proxy, for as long as this session lasts.
+    // The context on screen is declared for the other tools as `kdt-<context>`, and made the current
+    // one, for as long as this session lasts; behind a jump, through the same proxy.
     fn open_kube_alias(&mut self) {
-        let jumps = config::load().jumps;
-        if !crate::jump::for_context(&jumps, &self.context_label).is_some_and(|j| j.alias) {
+        let cfg = config::load();
+        let jump = crate::jump::for_context(&cfg.jumps, &self.context_label);
+        // Without a kubeconfig entry (a pod's service account), there is nothing to declare.
+        if cfg.kube_context == KubeContext::None
+            || jump.is_some_and(|j| !j.alias)
+            || crate::kubeconfig::lookup(&self.context_label).is_none()
+        {
             return;
         }
-        let Some(url) = crate::jump::proxy_url_for(&self.context_label) else { return };
-        match crate::ctxalias::create(&self.context_label, &url) {
+        let url = match jump {
+            Some(_) => match crate::jump::proxy_url_for(&self.context_label) {
+                Some(url) => Some(url),
+                None => return,
+            },
+            None => None,
+        };
+        let current = cfg.kube_context == KubeContext::Current;
+        match crate::ctxalias::create(&self.context_label, url.as_deref(), current) {
             Ok(alias) => {
                 self.kube_alias = Some(alias);
-                crate::jump::reserve_for_cli(&self.context_label, CLI_SPARES);
+                if jump.is_some() {
+                    crate::jump::reserve_for_cli(&self.context_label, CLI_SPARES);
+                }
             }
             Err(e) => {
                 let name = format!("kdt-{}", self.context_label);
@@ -12191,6 +12206,7 @@ pub async fn run(mut app: App, rebuild: impl Fn(Switch) -> App) -> Result<()> {
         .map(|(file, err)| lang::fill(lang::active().msg_config_invalid, &[("file", &file.display().to_string()), ("err", &err)]))
         .into_iter()
         .chain(config::warnings())
+        .chain(crate::kubeconfig::notice())
         .collect::<Vec<_>>();
     let notice = (!notice.is_empty()).then(|| notice.join(" — "));
     let target = crate::splash::Target {
