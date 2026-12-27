@@ -2552,7 +2552,7 @@ mod tests {
                 "azuread": { "items": [
                     {
                         "metadata": { "name": "azuread_group://6f9d9ad4-9fc2-42a7-9d43-fed6404fa9b1" },
-                        "displayName": "Claranet DevOps",
+                        "displayName": "Example DevOps",
                         "principalType": "group"
                     }
                 ]}
@@ -2560,7 +2560,7 @@ mod tests {
         }))];
         // The group list of the account reads as names.
         let indexed = index_attributes(&attrs);
-        assert_eq!(indexed.get("u-abc").unwrap().groups, vec!["Claranet DevOps"]);
+        assert_eq!(indexed.get("u-abc").unwrap().groups, vec!["Example DevOps"]);
 
         // And so does a binding that names the same group by principal only.
         let st = crate::lang::t(crate::ai::AiLanguage::En);
@@ -2576,7 +2576,7 @@ mod tests {
             st, &BTreeSet::new(), &[], &[crtb], &[], &BTreeMap::new(), &BTreeMap::new(),
             &BTreeMap::new(), &BTreeMap::new(), &group_names(&attrs),
         );
-        assert_eq!(out[0].subject_label, "Claranet DevOps");
+        assert_eq!(out[0].subject_label, "Example DevOps");
         // The principal itself stays as the row's id, so the GUID remains searchable.
         assert_eq!(out[0].subject_id, "6f9d9ad4-9fc2-42a7-9d43-fed6404fa9b1");
     }

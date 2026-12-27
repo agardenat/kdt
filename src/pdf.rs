@@ -18,7 +18,6 @@ const BRAND_RED_BORDER: &str = "#F4B5C0";
 const BRAND_TEXT_DARK: &str = "#1F1F1F";
 
 const BRAND_FONT_SANS: &[&str] = &[
-    "Claranet Sans",
     "Effra",
     "Inter",
     "Helvetica Neue",

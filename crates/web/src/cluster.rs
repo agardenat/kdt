@@ -126,8 +126,8 @@ fn tone_json(tone: LineColor) -> serde_json::Value {
 mod tests {
     use super::*;
 
-    fn hz() -> ClusterInfo {
-        // Les chiffres de `hz`, relevés dans le bandeau du TUI : un node, 4 cœurs, 7,6 Gi.
+    fn demo() -> ClusterInfo {
+        // Des chiffres relevés dans le bandeau du TUI : un node, 4 cœurs, 7,6 Gi.
         ClusterInfo {
             server_version: Some("v1.35.4+k3s1".to_string()),
             nodes_readable: true,
@@ -144,8 +144,8 @@ mod tests {
 
     #[test]
     fn le_bandeau_rend_les_memes_chiffres_que_le_tui() {
-        let v = payload("hz", "https://127.0.0.1:6443/", &hz());
-        assert_eq!(v["cluster"], "hz");
+        let v = payload("demo", "https://127.0.0.1:6443/", &demo());
+        assert_eq!(v["cluster"], "demo");
         assert_eq!(v["server_version"], "v1.35.4+k3s1");
         assert_eq!(v["nodes"]["ready"], 1);
         assert_eq!(v["nodes"]["total"], 1);
@@ -160,16 +160,16 @@ mod tests {
 
     #[test]
     fn un_node_absent_teinte_le_compte_sans_le_cacher() {
-        let info = ClusterInfo { node_count: 3, nodes_ready: 2, ..hz() };
-        let v = payload("hz", "https://127.0.0.1:6443/", &info);
+        let info = ClusterInfo { node_count: 3, nodes_ready: 2, ..demo() };
+        let v = payload("demo", "https://127.0.0.1:6443/", &info);
         assert_eq!(v["nodes"]["ready"], 2);
         assert_eq!(v["nodes"]["tone"], "warn");
     }
 
     #[test]
     fn sans_metrics_l_allocation_reste_vraie_et_l_usage_est_nul() {
-        let info = ClusterInfo { metrics_available: false, ..hz() };
-        let v = payload("hz", "https://127.0.0.1:6443/", &info);
+        let info = ClusterInfo { metrics_available: false, ..demo() };
+        let v = payload("demo", "https://127.0.0.1:6443/", &info);
         assert_eq!(v["cpu"]["alloc"], "4");
         assert!(v["cpu"]["used"].is_null());
         assert!(v["cpu"]["pct"].is_null());
@@ -188,21 +188,21 @@ mod tests {
             cpu_alloc_milli: 0,
             mem_alloc_bytes: 0,
             metrics_available: false,
-            ..hz()
+            ..demo()
         };
-        let v = payload("hz", "https://127.0.0.1:6443/", &info);
+        let v = payload("demo", "https://127.0.0.1:6443/", &info);
         assert!(v["nodes"].is_null());
         assert!(v["cpu"].is_null());
         assert!(v["mem"].is_null());
         // Le nom du cluster, lui, ne dépend d'aucun droit : c'est ce qui reste à afficher.
-        assert_eq!(v["cluster"], "hz");
+        assert_eq!(v["cluster"], "demo");
     }
 
     // Un dépassement se dit : la jauge sature à 100 %, le pourcentage non.
     #[test]
     fn un_depassement_reste_un_depassement() {
-        let info = ClusterInfo { cpu_use_milli: 4400, ..hz() };
-        let v = payload("hz", "https://127.0.0.1:6443/", &info);
+        let info = ClusterInfo { cpu_use_milli: 4400, ..demo() };
+        let v = payload("demo", "https://127.0.0.1:6443/", &info);
         assert_eq!(v["cpu"]["pct"], 110);
         assert_eq!(v["cpu"]["tone"], "err");
     }

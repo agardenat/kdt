@@ -1313,7 +1313,9 @@ mod tests {
         // Without anything to answer from nor anybody to ask, the session fails instead of hanging.
         std::fs::remove_file(&file).unwrap();
         let err = login_jump(&dir, "[]").await.open(None, false).await.err().unwrap();
-        assert!(lang::reads_as(&err.to_string(), lang::active().jump_needs_input), "{err}");
+        // Either language: another test switches the active one while this one runs.
+        let said = [crate::ai::AiLanguage::Fr, crate::ai::AiLanguage::En].map(|l| lang::t(l).jump_needs_input);
+        assert!(said.iter().any(|t| lang::reads_as(&err.to_string(), t)), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1409,7 +1411,7 @@ mod tests {
         assert!(ready.is_match("[me@jump ~]$"));
         assert!(ready.is_match("root@jump:~#"));
         assert!(!ready.is_match("Welcome"));
-        assert!(prompt.is_match("me@fpciadm3001's password:"));
+        assert!(prompt.is_match("me@admin-02's password:"));
         assert!(prompt.is_match("Mot de passe :"));
         assert!(!prompt.is_match("[me@jump ~]$"));
     }
