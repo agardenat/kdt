@@ -5,6 +5,9 @@ use clap::Parser;
 #[derive(Parser, Debug, Clone)]
 #[command(version, about = "kdt — Kubernetes Diagnostic Tools")]
 pub struct Args {
+    #[command(subcommand)]
+    pub command: Option<Command>,
+
     #[arg(short = 'n', long)]
     pub namespace: Option<String>,
 
@@ -29,4 +32,18 @@ pub struct Args {
     /// Read one `secret:` reference and print its length, never its value, then exit.
     #[arg(long, value_name = "REFERENCE")]
     pub check_secret: Option<String>,
+}
+
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum Command {
+    /// Get the secret sources ready: open their session, ask for the values they miss and keep them,
+    /// check each one, then read kdt's kubeconfig again; non-zero when something is not ready.
+    Login,
+    /// Write the variables the config file uses to `secrets.env`, commented out, to be filled in
+    /// ahead of time; what the file already has is left as it is.
+    Init {
+        /// Say what would be written, without writing it.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }

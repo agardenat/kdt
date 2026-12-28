@@ -8,6 +8,22 @@ tag `v<version>` qui a déclenché sa publication.
 Les entrées jusqu'à la 1.24.0 incluse ont été reconstruites après coup depuis l'historique git :
 elles disent ce que chaque version a apporté, pas ce qui en avait été annoncé à l'époque.
 
+## [2.16.0] — 2026-12-28
+
+- **feat(login)** — `kdt login` prépare les sources de secrets dans le terminal : session ouverte ou
+  renouvelée, valeurs manquantes demandées et gardées, chaque source vérifiée, kubeconfig de kdt relu.
+  Une valeur refusée est effacée et redemandée. Sort en `1` si quelque chose n'est pas prêt.
+- **feat(init)** — `kdt init` ajoute à `secrets.env`, en commentaire, les variables `${VAR}` de la
+  configuration qui n'y sont pas encore, pour les renseigner d'avance ; `--dry-run` affiche sans
+  écrire. Clé `variables` : la description de chacune.
+- **feat(secrets)** — un template `kind: secrets` peut déclarer ce que sa source attend de la
+  personne : `session`, `asks`, `check`. À l'ouverture d'un contexte à rebond, une valeur manquante
+  est demandée et gardée dans la source, au lieu de poser à chaque lancement la question du serveur.
+- **fix(jump)** — `kubectl` ne perd plus l'accès au contexte après un refus isolé : un mot de passe
+  saisi qui avait déjà ouvert une session était oublié, et effacé de la source, au premier refus d'une
+  session de fond ; les sessions suivantes échouaient en « attend une réponse, qui ne se donne qu'à
+  l'ouverture du contexte ». Il est maintenant retenté, et abandonné au troisième refus de suite.
+
 ## [2.15.0] — 2026-12-27
 
 - **feat(kubeconfig)** — clé `kubeconfig` : kdt peut avoir un kubeconfig à lui, relu à chaque

@@ -46,6 +46,8 @@ pub struct FileConfig {
     pub kubeconfig: Option<crate::kubeconfig::Settings>,
     // What the standard kubeconfig says of the context on screen: see `ctxalias.rs`.
     pub kube_context: crate::kubeconfig::KubeContext,
+    // What the `${VAR}` of this file are for, by name: what `kdt init` writes above each one.
+    pub variables: std::collections::BTreeMap<String, String>,
 }
 
 // Load the config file, falling back to defaults when it is missing or malformed
@@ -93,26 +95,112 @@ enum Warning {
     Problem(String),
 }
 
-fn read() -> (FileConfig, Option<(PathBuf, String)>, Vec<Warning>) {
+/// A `${VAR}` of the config file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Variable {
+    pub name: String,
+    pub description: Option<String>,
+    // The named entries, or top-level keys, that use it.
+    pub used_by: Vec<String>,
+    // Only ever written `${VAR:-default}`.
+    pub optional: bool,
+    pub set: bool,
+}
+
+/// The variables the config file and its personal layer use, in the order they appear.
+pub fn variables() -> Result<Vec<Variable>, (PathBuf, String)> {
+    let Some((path, text, overlay)) = texts() else {
+        return Ok(Vec::new());
+    };
+    let local = local_path();
+    let overlay = overlay.as_deref().map(|t| (local.as_path(), t));
+    let mut problems = Vec::new();
+    let value = merged(&path, &text, overlay, &mut problems).map_err(|e| (path, e))?;
+    let vars = secrets_file().0;
+    Ok(used_variables(&value, &|n| lookup_in(&vars, n)))
+}
+
+fn used_variables(value: &serde_yaml::Value, lookup: &dyn Fn(&str) -> Option<String>) -> Vec<Variable> {
+    fn walk(v: &serde_yaml::Value, owner: &str, out: &mut Vec<Variable>) {
+        use serde_yaml::Value;
+        match v {
+            Value::String(s) => {
+                let seen = std::cell::RefCell::new(Vec::new());
+                let mut required = Vec::new();
+                expand(
+                    s,
+                    &|n| {
+                        seen.borrow_mut().push(n.to_string());
+                        None
+                    },
+                    &mut required,
+                );
+                for name in seen.into_inner() {
+                    let at = out.iter().position(|u| u.name == name).unwrap_or_else(|| {
+                        out.push(Variable { name: name.clone(), description: None, used_by: Vec::new(), optional: true, set: false });
+                        out.len() - 1
+                    });
+                    out[at].optional &= !required.contains(&name);
+                    if !out[at].used_by.iter().any(|o| o == owner) {
+                        out[at].used_by.push(owner.to_string());
+                    }
+                }
+            }
+            Value::Sequence(items) => items.iter().for_each(|i| walk(i, name_of(i).unwrap_or(owner), out)),
+            Value::Mapping(m) => m.values().for_each(|i| walk(i, owner, out)),
+            Value::Tagged(t) => walk(&t.value, owner, out),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    let Some(root) = value.as_mapping() else {
+        return out;
+    };
+    for (k, v) in root {
+        let key = k.as_str().unwrap_or_default();
+        if key != "variables" {
+            walk(v, key, &mut out);
+        }
+    }
+    for v in &mut out {
+        v.description = value.get("variables").and_then(|d| d.get(&v.name)).and_then(serde_yaml::Value::as_str).map(str::to_string);
+        v.set = lookup(&v.name).is_some();
+    }
+    out
+}
+
+fn lookup_in(vars: &std::collections::HashMap<String, String>, name: &str) -> Option<String> {
+    match std::env::var(name) {
+        Ok(v) if !v.is_empty() => Some(v),
+        _ => vars.get(name).filter(|v| !v.is_empty()).cloned(),
+    }
+}
+
+// The config file that is read, its text and the personal layer's; `None` when there is neither.
+fn texts() -> Option<(PathBuf, String, Option<String>)> {
     let path = config_path();
     migrate_json(&path);
     // A conversion that could not write leaves the JSON file in place: it is still read.
     let legacy = path.with_extension("json");
-    let local = local_path();
-    let overlay = std::fs::read_to_string(&local).ok();
+    let overlay = std::fs::read_to_string(local_path()).ok();
     let (path, text) = match std::fs::read_to_string(&path) {
         Ok(s) => (path, s),
         Err(_) => match std::fs::read_to_string(&legacy) {
             Ok(s) if !is_json(&path) => (legacy, s),
             _ if overlay.is_some() => (path, String::new()),
-            _ => return (FileConfig::default(), None, Vec::new()),
+            _ => return None,
         },
     };
-    let (vars, mut warnings) = secrets_file();
-    let lookup = |name: &str| match std::env::var(name) {
-        Ok(v) if !v.is_empty() => Some(v),
-        _ => vars.get(name).filter(|v| !v.is_empty()).cloned(),
+    Some((path, text, overlay))
+}
+
+fn read() -> (FileConfig, Option<(PathBuf, String)>, Vec<Warning>) {
+    let Some((path, text, overlay)) = texts() else {
+        return (FileConfig::default(), None, Vec::new());
     };
+    let local = local_path();
+    let (vars, mut warnings) = secrets_file();
+    let lookup = |name: &str| lookup_in(&vars, name);
     let dir = |d: PathBuf| Box::new(crate::templates::Dir::new(d)) as Box<dyn crate::templates::Source>;
     let overlay = overlay.as_deref().map(|t| (local.as_path(), t));
     match parse_with(&path, &text, overlay, &lookup, &dir) {
@@ -225,15 +313,8 @@ struct Parsed {
     templates: Box<dyn crate::templates::Source>,
 }
 
-// Parse, then substitute `${VAR}` in the string values of the tree, never in the raw text: a value
-// cannot bring YAML structure of its own. Then the jumps that name a template get its body.
-fn parse_with(
-    path: &Path,
-    text: &str,
-    overlay: Option<(&Path, &str)>,
-    lookup: &dyn Fn(&str) -> Option<String>,
-    templates: &dyn Fn(PathBuf) -> Box<dyn crate::templates::Source>,
-) -> Result<Parsed, String> {
+// The config file with the personal layer over it, its variables still as written.
+fn merged(path: &Path, text: &str, overlay: Option<(&Path, &str)>, problems: &mut Vec<String>) -> Result<serde_yaml::Value, String> {
     let value: serde_yaml::Value = if is_json(path) {
         let json: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
         serde_yaml::to_value(json).map_err(|e| e.to_string())?
@@ -243,10 +324,9 @@ fn parse_with(
     } else {
         serde_yaml::from_str(text).map_err(|e| e.to_string())?
     };
-    let mut problems = Vec::new();
     // An unreadable layer is set aside, said, and the base still read: the reverse would lose the
     // shared settings for a typo in the personal ones.
-    let value = match overlay.filter(|(_, t)| !t.trim().is_empty()) {
+    Ok(match overlay.filter(|(_, t)| !t.trim().is_empty()) {
         Some((local, t)) => match serde_yaml::from_str::<serde_yaml::Value>(t) {
             Ok(o @ serde_yaml::Value::Mapping(_)) => merge(value, o),
             Ok(_) => {
@@ -259,7 +339,20 @@ fn parse_with(
             }
         },
         None => value,
-    };
+    })
+}
+
+// Parse, then substitute `${VAR}` in the string values of the tree, never in the raw text: a value
+// cannot bring YAML structure of its own. Then the jumps that name a template get its body.
+fn parse_with(
+    path: &Path,
+    text: &str,
+    overlay: Option<(&Path, &str)>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    templates: &dyn Fn(PathBuf) -> Box<dyn crate::templates::Source>,
+) -> Result<Parsed, String> {
+    let mut problems = Vec::new();
+    let value = merged(path, text, overlay, &mut problems)?;
     let mut missing = Vec::new();
     let mut value = expand_tree(value, lookup, &mut missing);
     let dir = match value.get("templates_dir").and_then(serde_yaml::Value::as_str) {
@@ -408,7 +501,7 @@ const KEY_ORDER: &[&str] = &[
     "name", "contexts", "base_url", "api_key", "model", "context_window", "command", "then", "user",
     "encode", "connect", "ready", "prompt", "escape", "open_timeout", "spare", "max_sessions",
     "template", "params", "answers", "match", "secret", "templates_dir", "secrets", "kubeconfig",
-    "kube_context",
+    "kube_context", "variables",
 ];
 
 fn reorder(value: serde_yaml::Value) -> serde_yaml::Value {
@@ -708,6 +801,26 @@ mod tests {
         assert!(p.missing.is_empty(), "optional variables are never reported");
         assert_eq!(p.cfg.language.as_deref(), Some("fr"));
         assert_eq!(p.cfg.providers[0].api_key.as_deref(), Some("x|k"));
+    }
+
+    #[test]
+    fn the_variables_in_use_are_listed_with_what_they_are_for() {
+        let base = "variables: {KEY: 'the key', OTHER: unused}\nproviders:\n- {name: p, api_key: '${KEY}'}\n- {name: q, api_key: '${KEY}'}\nsecrets:\n- {name: s, params: {user: '${ME:-}'}}\njumps:\n- {name: j, user: '${ME:-}|${ID}', then: ['echo $${NO} $x']}\n- {name: k, user: '${GONE}'}\ntemplates_dir: ${DIR:-x}\n";
+        let over = "variables: {ID: mine}\njumps:\n- !remove {name: k}\n- {name: l, user: '${ID:-}'}\n";
+        let value = merged(Path::new("config.yaml"), base, Some((Path::new("l"), over)), &mut Vec::new()).unwrap();
+        let got = used_variables(&value, &vars(&[("KEY", "v")]));
+        let line = |v: &Variable| format!("{} {:?} {} opt={} set={}", v.name, v.description.as_deref(), v.used_by.join("+"), v.optional, v.set);
+        let mut got: Vec<String> = got.iter().map(line).collect();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                "DIR None templates_dir opt=true set=false",
+                "ID Some(\"mine\") j+l opt=false set=false",
+                "KEY Some(\"the key\") p+q opt=false set=true",
+                "ME None s+j opt=true set=false",
+            ]
+        );
     }
 
     #[test]

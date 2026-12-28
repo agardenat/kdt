@@ -56,7 +56,13 @@ commandes que ci-dessus. `kdt --version` donne la version en place.
 
 ```bash
 kdt [OPTIONS]
+kdt login
+kdt init [--dry-run]
 ```
+
+`kdt init` prépare `secrets.env` depuis les variables de la configuration (voir « Variables »).
+`kdt login` prépare les sources de secrets, dans le terminal et sans ouvrir l'interface (voir
+« Secrets »).
 
 | Option | Description | Défaut |
 |---|---|---|
@@ -775,12 +781,19 @@ facultative : `défaut` (vide pour `${NOM:-}`) si elle est absente, jamais signa
   `ACCOUNT` fait demander le compte, un `api_key` vide laisse le fournisseur sans clé.
 - Les variables absentes sont nommées sur la mire et dans le pied de page au démarrage, sans valeur.
 - Un `secrets.env` lisible par d'autres comptes est signalé (`chmod 600`).
+- `kdt init` ajoute à `secrets.env`, créé en `600` s'il manque, une ligne `# export NOM=` en
+  commentaire pour chaque variable de la configuration (couche personnelle comprise) qui n'y est pas
+  encore. Les lignes présentes, commentées ou non, ne sont jamais modifiées. `--dry-run` affiche sans
+  écrire. La clé `variables` du fichier de configuration donne la description écrite au-dessus de
+  chaque ligne ; à défaut, le nom des éléments qui s'en servent.
 
 ```yaml
 providers:
   - name: openai
     base_url: https://api.openai.com/v1
     api_key: ${OPENAI_KEY}
+variables:
+  OPENAI_KEY: clé d'API du compte de l'équipe
 ```
 
 ### Secrets
@@ -791,18 +804,18 @@ l'ouverture du contexte), gardée en mémoire le temps du processus, jamais écr
 
 ```yaml
 secrets:
-  - name: vault
-    template: my-vault
-    params: {addr: https://vault.example}
+  - name: store
+    template: my-store
+    params: {addr: https://store.example}
 providers:
   - name: openai
-    api_key: secret:vault:team/ai#openai
+    api_key: secret:store:team/ai#openai
 ```
 
 Une source est un template `kind: secrets` (voir « Templates ») :
 
 ```yaml
-name: my-vault
+name: my-store
 kind: secrets
 params:
   addr: {type: string, required: true}
@@ -822,6 +835,33 @@ secrets:
   d'erreur, jamais la sortie standard.
 - `store` (facultatif) écrit une valeur, reçue sur l'entrée standard ; `drop` (facultatif) efface
   l'entrée. Une source qui les a peut retenir ce qui est saisi pour un rebond (`remember`).
+
+Une source peut aussi déclarer ce qu'elle attend de la personne ; les trois clés sont facultatives :
+
+```yaml
+secrets:
+  session:
+    check: [my-secret-tool, whoami]
+    open: [my-secret-tool, login]
+  asks:
+    - label: mon mot de passe
+      read: [my-secret-tool, get, me]
+      store: [my-secret-tool, put, me]
+      drop: [my-secret-tool, delete, me]
+  check: [my-secret-tool, ping]
+```
+
+- `session` : la connexion dont la source dépend. `open` est lancé sur le terminal par `kdt login`,
+  même si la session est valable : c'est à la commande de ne rien faire, ou de renouveler.
+- `asks` : les valeurs sans lesquelles la source ne lit rien. `read` échoue ou ne rend rien quand la
+  valeur manque ; `store` la reçoit sur l'entrée standard ; `drop` (facultatif) l'efface.
+- `check` : la source répond-elle ? Le code de sortie 3 veut dire que la valeur demandée est refusée :
+  elle est effacée et redemandée, trois essais au plus. Tout autre échec la laisse en place.
+
+`kdt login` ouvre les sessions, demande et garde les valeurs absentes, vérifie chaque source, puis
+relit le kubeconfig de kdt. Il sort en `1` si quelque chose n'est pas prêt. À l'ouverture d'un
+contexte à rebond, la fenêtre demande et garde de même les valeurs absentes des sources du rebond,
+si leur session est valable ; `Entrée` passe, et la question du serveur est alors posée.
 
 ### Templates
 
@@ -873,7 +913,7 @@ sinon `~/.kube/config`), qui n'est jamais remplacé.
 
 ```yaml
 kubeconfig:
-  source: secret:vault:team/kube#kubeconfig
+  source: secret:store:team/kube#kubeconfig
 ```
 
 | Clé | Rôle | Défaut |
@@ -976,7 +1016,9 @@ jumps:
 - **Réponses** : une question reconnue par `prompt` et par le `match` d'une entrée de `answers`
   est remplie depuis `secret`, à défaut depuis `remember`, à défaut demandée ; ce qui est saisi est
   écrit sous `remember`. Une réponse suivie de la même question est refusée : elle n'est plus
-  essayée, et une réponse retenue refusée est effacée (`drop` de la source). Un secret illisible
+  essayée, et une réponse retenue refusée est effacée (`drop` de la source). Une réponse qui a déjà
+  ouvert une session survit à un refus isolé : la session est retentée, et la réponse n'est
+  abandonnée qu'au troisième refus de suite. Un secret illisible
   fait poser la question, avec la raison. Un secret n'est jamais tapé ailleurs qu'en réponse à une
   question : `then` n'en contient pas.
 - **Questions** : une question reconnue par `prompt` (et le compte de `%u`) est posée dans une
@@ -1258,6 +1300,7 @@ Logs applicatifs : `$KDT_LOG`, `$XDG_STATE_HOME/kdt/kdt.log`, `~/.local/state/kd
 | `diagnostic.rs` · `spread.rs` · `extract.rs` · `pdf.rs` | Diagnostic, répartition des replicas, extraction, rendu Typst |
 | `enrich.rs` · `ai.rs` | Contexte lié à un évènement, client OpenAI |
 | `jump.rs` | Rebonds : sessions en pseudo-terminal, proxy SOCKS5 local à jeton |
+| `secretref.rs` · `login.rs` · `init.rs` | Références `secret:` et leurs sources, `kdt login`, `kdt init` |
 | `lang.rs` · `clip.rs` | Table de chaînes FR/EN, presse-papier OSC 52 |
 
 Stack : Rust 2021 · `kube` 3.1 (rustls, socks5) · `k8s-openapi` 0.27 · `ratatui` 0.30 · `tokio` ·

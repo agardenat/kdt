@@ -74,6 +74,12 @@ async fn main() -> Result<()> {
         glyphs::print_report()?;
         return Ok(());
     }
+    if let Some(cli::Command::Login) = args.command {
+        std::process::exit(i32::from(!kdt::login::run().await));
+    }
+    if let Some(cli::Command::Init { dry_run }) = args.command {
+        std::process::exit(i32::from(!kdt::init::run(dry_run)));
+    }
     if args.check_config {
         let (report, bad) = kdt::check::config_report().await;
         print!("{report}");

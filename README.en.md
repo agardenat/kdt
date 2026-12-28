@@ -56,17 +56,24 @@ Packages and archives: install the new version over the old one with the same co
 
 ```bash
 kdt [OPTIONS]
+kdt login
+kdt init [--dry-run]
 ```
+
+`kdt init` prepares `secrets.env` from the variables of the configuration (see "Variables").
+`kdt login` gets the secret sources ready, in the terminal and without opening the interface (see
+"Secrets").
 
 | Option | Description | Default |
 |---|---|---|
 | `-n, --namespace <NS>` | Namespace(s) to watch, comma-separated | all |
 | `-A, --all-namespaces` | All namespaces | — |
-| `--context <CTX>` | kubeconfig context | current context |
+| `--context <CTX>` | kubeconfig context; a `kdt-<context>` opens the context it stands for | current context |
 | `--buffer-size <N>` | Event buffer size | `5000` |
 
-Connects through the standard kubeconfig, `proxy-url` included. When DNS returns both IPv4 and
-IPv6 for the API server, IPv4 is tried first. The app starts on the events view.
+Connects through the standard kubeconfig, `proxy-url` included, and kdt's own when one is configured
+(see "kdt's own kubeconfig"). When DNS returns both IPv4 and IPv6 for the API server, IPv4 is tried
+first. The app starts on the events view.
 
 ## Command palette (`:`)
 
@@ -134,12 +141,12 @@ the RBAC view).
 | `quit` | `q` | Quit |
 
 `:ctx` without an argument lists the kubeconfig's contexts (`KUBECONFIG` merged the way kubectl
-does); completion matches the typed text anywhere in the name, so an EKS ARN can be picked by its
+does), after those of kdt's own kubeconfig when one is configured; completion matches the typed text anywhere in the name, so an EKS ARN can be picked by its
 end. The chosen context goes through the startup connection screen while the current session stays
 intact behind it: `q` goes back to it, `Enter` goes in even if the cluster is unreachable. Once
 switched, kdt starts over on the events view of all namespaces of the new cluster; open
-port-forwards are closed. The kubeconfig itself is not modified (kubectl's current context stays the
-same), and `E` (shell) targets the context on screen.
+port-forwards are closed. kubectl's current context follows (see "The `kdt-<context>` context"), and
+`E` (shell) targets the context on screen.
 
 ## Keys
 
@@ -761,12 +768,19 @@ is.
   without `ACCOUNT` has the account asked, an empty `api_key` leaves the provider without a key.
 - Unset variables are named on the startup screen and in the footer at startup, never a value.
 - A `secrets.env` readable by other accounts is reported (`chmod 600`).
+- `kdt init` adds to `secrets.env`, created as `600` when missing, a commented out `# export NAME=`
+  line for each variable of the configuration (personal layer included) that is not there yet. Lines
+  already there, commented out or not, are never changed. `--dry-run` shows without writing. The
+  `variables` key of the config file gives the description written above each line, failing that the
+  names of the entries that use it.
 
 ```yaml
 providers:
   - name: openai
     base_url: https://api.openai.com/v1
     api_key: ${OPENAI_KEY}
+variables:
+  OPENAI_KEY: API key of the team's account
 ```
 
 ### Secrets
@@ -777,18 +791,18 @@ memory for the life of the process, never written nor logged.
 
 ```yaml
 secrets:
-  - name: vault
-    template: my-vault
-    params: {addr: https://vault.example}
+  - name: store
+    template: my-store
+    params: {addr: https://store.example}
 providers:
   - name: openai
-    api_key: secret:vault:team/ai#openai
+    api_key: secret:store:team/ai#openai
 ```
 
 A source is a `kind: secrets` template (see "Templates"):
 
 ```yaml
-name: my-vault
+name: my-store
 kind: secrets
 params:
   addr: {type: string, required: true}
@@ -808,6 +822,33 @@ secrets:
   never standard output.
 - `store` (optional) writes a value, received on standard input; `drop` (optional) deletes the
   entry. A source that has them can keep what is typed for a jump (`remember`).
+
+A source can also declare what it expects from the person; all three keys are optional:
+
+```yaml
+secrets:
+  session:
+    check: [my-secret-tool, whoami]
+    open: [my-secret-tool, login]
+  asks:
+    - label: my password
+      read: [my-secret-tool, get, me]
+      store: [my-secret-tool, put, me]
+      drop: [my-secret-tool, delete, me]
+  check: [my-secret-tool, ping]
+```
+
+- `session`: the login the source depends on. `open` is run on the terminal by `kdt login`, even when
+  the session is good: doing nothing, or renewing, is up to the command.
+- `asks`: the values without which the source reads nothing. `read` fails or returns nothing when the
+  value is missing; `store` receives it on standard input; `drop` (optional) deletes it.
+- `check`: does the source answer? Exit code 3 means the value asked for is refused: it is deleted and
+  asked again, three attempts at most. Any other failure leaves it in place.
+
+`kdt login` opens the sessions, asks for and keeps the missing values, checks each source, then reads
+kdt's own kubeconfig again. It exits with `1` when something is not ready. When a context behind a
+jump is opened, the window likewise asks for and keeps the values missing from the jump's sources, if
+their session is good; `Enter` skips, and the server's question is then asked.
 
 ### Templates
 
@@ -852,6 +893,55 @@ exists (owned by root, not writable by others), the directory must also sit in a
 `git verify-commit`), with no file modified, added or ignored. Otherwise no template is read, and
 the reason is shown.
 
+### kdt's own kubeconfig
+
+The `kubeconfig` key gives kdt a kubeconfig of its own, read before the standard one (`KUBECONFIG`,
+else `~/.kube/config`), which is never replaced.
+
+```yaml
+kubeconfig:
+  source: secret:store:team/kube#kubeconfig
+```
+
+| Key | Role | Default |
+|---|---|---|
+| `path` | kdt's file, `~/` accepted; refused if it is the standard kubeconfig | `kubeconfig` next to the config file |
+| `source` | `secret:` reference (see "Secrets") read again at every start: YAML or base64 | — |
+
+- At startup the source is read, checked (at least one context) and written to `path` (600) if it
+  changed. A source that cannot be read, or stays silent for 5 s, leaves the previous copy in use,
+  with the reason on the startup screen and in the footer. Without a copy, kdt waits for the source.
+- A context is looked up in kdt's file, then in the standard kubeconfig, and read entirely from the
+  one that declares it: two users with the same name do not mix.
+- Without `--context`, the context opened is the standard kubeconfig's current context, failing that
+  the one of kdt's file.
+
+### The `kdt-<context>` context
+
+While kdt runs, the standard kubeconfig declares `kdt-<context>` and makes it the current context:
+`kubectl get pods`, `helm`, `flux`… run from another terminal target the cluster on screen. The name
+is in the banner (`kubectl kdt-prod-dc2`).
+
+| `kube_context` | Effect |
+|---|---|
+| `current` (default) | `kdt-<context>` declared and current |
+| `declared` | declared, current context unchanged (`kubectl --context kdt-<context>`) |
+| `none` | nothing is written |
+
+- **File**: the first of `KUBECONFIG` that exists, else `~/.kube/config`, created (600) when missing.
+  It is rewritten under kubectl's `<file>.lock`; as with `kubectl config`, its comments are lost.
+- **Content**: the original cluster is copied. The user is referenced when it comes from the standard
+  kubeconfig; it is copied when it comes from kdt's file, and the kubeconfig is then closed to other
+  accounts.
+- **Ownership**: the entries carry a `kdt` extension (pid of the process) and kdt touches only those.
+  A second instance on the same context takes `kdt-<context>-2`, and so on; a name already taken by an
+  entry without that mark is left alone.
+- **Removal**: on quitting, on `:ctx`, on `SIGTERM` and when the terminal closes; after a `kill -9`,
+  the next time kdt writes. The previous current context is restored, unless another one was chosen
+  meanwhile. With several instances, the last one opened wins, and each exit hands back to the
+  previous one.
+- The `kdt-…` contexts are not offered by `:ctx`.
+
 ### Jump hosts
 
 A cluster that only a jump host can see keeps its kubeconfig entry: the `jumps` key says how to get
@@ -885,6 +975,7 @@ jumps:
 | `open_timeout` | Time allowed to open a session, in seconds, typing excluded | `120` |
 | `spare` | Sessions opened ahead of time, up to the final prompt | `2` |
 | `max_sessions` | Sessions open at the same time | `12` |
+| `alias` | `false`: no `kdt-<context>` for the contexts of this jump | `true` |
 | `answers` | Answers taken from a secret: `match` (regular expression on the question), `secret`, `remember` (see **Answers**) | `[]` |
 | `remember_user` | Reference where the typed account is kept, and read back when `user` is absent | — |
 | `template`, `params` | Entry built from a `kind: jump` template (see "Templates") | — |
@@ -901,7 +992,9 @@ jumps:
 - **Answers**: a question matched by `prompt` and by the `match` of an `answers` entry is filled
   from `secret`, failing that from `remember`, failing that asked; what is typed is written under
   `remember`. An answer followed by the same question is refused: it is not tried again, and a kept
-  answer that is refused is deleted (the source's `drop`). An unreadable secret has the question
+  answer that is refused is deleted (the source's `drop`). An answer that already opened a session
+  survives an isolated refusal: the session is tried again, and the answer is given up only at the
+  third refusal in a row. An unreadable secret has the question
   asked, with the reason. A secret is never typed anywhere but in answer to a question: `then`
   holds none.
 - **Questions**: a question matched by `prompt` (and the `%u` account) is asked in a kdt window,
@@ -1149,6 +1242,7 @@ Application logs: `$KDT_LOG`, `$XDG_STATE_HOME/kdt/kdt.log`, `~/.local/state/kdt
 | `diagnostic.rs` · `spread.rs` · `extract.rs` · `pdf.rs` | Diagnostic, replica placement, extraction, Typst rendering |
 | `enrich.rs` · `ai.rs` | Context related to an event, OpenAI client |
 | `jump.rs` | Jump hosts: pseudo-terminal sessions, token-protected local SOCKS5 proxy |
+| `secretref.rs` · `login.rs` · `init.rs` | `secret:` references and their sources, `kdt login`, `kdt init` |
 | `lang.rs` · `clip.rs` | FR/EN string table, OSC 52 clipboard |
 
 Stack: Rust 2021 · `kube` 3.1 (rustls, socks5) · `k8s-openapi` 0.27 · `ratatui` 0.30 · `tokio` ·

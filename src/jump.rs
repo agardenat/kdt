@@ -285,6 +285,10 @@ pub async fn prepare(cfg: &JumpConfig, asker: Asker) -> Result<()> {
     if jump.has_live_spare() {
         return Ok(());
     }
+    // What the sources of its answers miss is asked first: without it, each of them would fail and
+    // its question be asked in its place.
+    let answers = cfg.answers.iter().filter_map(|a| a.secret.as_deref());
+    crate::secretref::complete(cfg.user.as_deref().into_iter().chain(answers), &asker).await;
     // Failed or abandoned half-way, a typed account is asked again next time rather than kept.
     let mut forget = ForgetAccount(Some(&jump.user));
     let session = jump.open(Some(&asker), true).await?;
