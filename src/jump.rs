@@ -333,6 +333,28 @@ async fn started(cfg: &JumpConfig) -> Result<Arc<Jump>> {
     Ok(jump)
 }
 
+// A server under a burst of logins refuses a right password now and then. An answer that has already
+// opened a session is only given up after this many refusals in a row.
+const MAX_REFUSALS: u32 = 3;
+
+#[derive(Default)]
+struct Refusals {
+    count: u32,
+    last: Option<Instant>,
+}
+
+/// A proven answer refused: this session is lost, the answer is not.
+#[derive(Debug)]
+struct RefusedOnce(String);
+
+impl std::fmt::Display for RefusedOnce {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RefusedOnce {}
+
 struct Jump {
     cfg: JumpConfig,
     ready: Regex,
@@ -348,6 +370,8 @@ struct Jump {
     // Where each remembered answer came from, and the origins a question refused: not tried again.
     origin: Mutex<HashMap<String, Origin>>,
     refused: Mutex<HashSet<(String, Origin)>>,
+    // Answers that have opened a session, and how many refusals each has had since.
+    proven: Mutex<HashMap<String, Refusals>>,
     user: Mutex<Option<String>>,
     spares: Mutex<Vec<Session>>,
     opening: AtomicUsize,
@@ -414,6 +438,7 @@ impl Jump {
             token: random_hex(16)?,
             listener: Mutex::new(Some(listener)),
             answers: Mutex::new(HashMap::new()),
+            proven: Mutex::new(HashMap::new()),
             user: Mutex::new(None),
             spares: Mutex::new(Vec::new()),
             opening: AtomicUsize::new(0),
@@ -475,7 +500,13 @@ impl Jump {
                 Err(e) => tracing::info!(jump = %self.cfg.name, error = %format!("{e:#}"), "spare session unusable, opening another"),
             }
         }
-        let session = self.open(None, urgent).await?;
+        let session = match self.open(None, urgent).await {
+            Err(e) if e.is::<RefusedOnce>() => {
+                tracing::info!(jump = %self.cfg.name, error = %format!("{e:#}"), "opening another session");
+                self.open(None, urgent).await?
+            }
+            opened => opened?,
+        };
         self.refill();
         self.open_stream(session, host, port).await
     }
@@ -616,6 +647,30 @@ impl Jump {
         Ok(user)
     }
 
+    // Whether a refused answer is kept: it has worked before, and has not been refused too many times
+    // since. Sessions opened together are refused together, which counts once: only an answer sent
+    // after the last refusal says anything new.
+    fn still_trusted(&self, key: &str, sent: Instant) -> bool {
+        let mut proven = self.proven.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(r) = proven.get_mut(key) else { return false };
+        if r.last.is_none_or(|last| sent > last) {
+            r.count += 1;
+            r.last = Some(Instant::now());
+        }
+        if r.count < MAX_REFUSALS {
+            return true;
+        }
+        proven.remove(key);
+        false
+    }
+
+    fn proved(&self, keys: &[(String, Instant)]) {
+        let mut proven = self.proven.lock().unwrap_or_else(|e| e.into_inner());
+        for (key, _) in keys {
+            proven.insert(key.clone(), Refusals::default());
+        }
+    }
+
     // Read until a shell listens, answering the questions on the way: its prompt recognised by
     // `ready`, or the marker of a probe typed into a terminal gone quiet.
     async fn wait_ready(&self, s: &mut Session, screen: &mut Screen, asker: Option<&Asker>) -> Result<()> {
@@ -627,7 +682,7 @@ impl Jump {
         let marker = format!("kdt-ready-{nonce}");
         let probe = format!("printf 'kdt-ready-%s\\n' {nonce}\r");
         // The questions answered from memory during this step: asked again, the answer was wrong.
-        let mut answered: Vec<String> = Vec::new();
+        let mut answered: Vec<(String, Instant)> = Vec::new();
         let mut buf = [0u8; 4096];
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -658,6 +713,7 @@ impl Jump {
                 }
             }
             if screen.contains(&marker) {
+                self.proved(&answered);
                 screen.clear();
                 return Ok(());
             }
@@ -669,16 +725,20 @@ impl Jump {
             let last = screen.last_line();
             if self.prompt.is_match(&last) {
                 let key = last.trim().to_string();
+                let sent = answered.iter().rev().find(|(k, _)| *k == key).map(|(_, at)| *at);
+                if sent.is_some_and(|at| self.still_trusted(&key, at)) {
+                    bail!(RefusedOnce(lang::fill(st.jump_refused_once, &[("name", name), ("prompt", &key)])));
+                }
                 let remembered = self.answers.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
                 let answer = match remembered {
-                    Some(a) if !answered.contains(&key) => a,
+                    Some(a) if sent.is_none() => a,
                     _ => {
                         self.answers.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
                         let rule = self.from_config.iter().find(|(r, _)| r.is_match(&key)).map(|(_, a)| a.clone());
                         let remember = rule.as_ref().and_then(|a| a.remember.clone());
                         // Asked again right after an answer: refused. Not tried again, and a kept
                         // one is deleted.
-                        if answered.contains(&key) {
+                        if sent.is_some() {
                             let origin = self.origin.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
                             if let Some(o) = origin {
                                 self.refused.lock().unwrap_or_else(|e| e.into_inner()).insert((key.clone(), o));
@@ -734,12 +794,13 @@ impl Jump {
                         a
                     }
                 };
-                answered.push(key);
+                answered.push((key, Instant::now()));
                 s.pty.write_all(format!("{answer}\r").as_bytes()).await?;
                 screen.clear();
                 continue;
             }
             if self.ready.is_match(&last) {
+                self.proved(&answered);
                 screen.clear();
                 return Ok(());
             }
@@ -1050,7 +1111,7 @@ fn random_hex(bytes: usize) -> io::Result<String> {
 }
 
 // A question handed to the window, the answer awaited. `None` when the window abandoned or is gone.
-async fn ask(asker: &Asker, prompt: &str, hidden: bool) -> Option<String> {
+pub(crate) async fn ask(asker: &Asker, prompt: &str, hidden: bool) -> Option<String> {
     let (reply, answer) = oneshot::channel();
     asker.send(JumpEvent::Ask { prompt: prompt.to_string(), hidden, reply }).ok()?;
     answer.await.ok().flatten()
@@ -1317,6 +1378,25 @@ mod tests {
         let said = [crate::ai::AiLanguage::Fr, crate::ai::AiLanguage::En].map(|l| lang::t(l).jump_needs_input);
         assert!(said.iter().any(|t| lang::reads_as(&err.to_string(), t)), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_proven_answer_outlives_refusals_that_come_together() {
+        let cfg: JumpConfig = serde_yaml::from_str("{name: t, command: [sh]}").unwrap();
+        let j = Jump::new(cfg).await.unwrap();
+        let k = "Password:";
+        assert!(!j.still_trusted(k, Instant::now()), "never accepted: refused for good");
+        j.proved(&[(k.to_string(), Instant::now())]);
+        let burst = Instant::now();
+        for _ in 0..10 {
+            assert!(j.still_trusted(k, burst), "sent together, refused together: one refusal");
+        }
+        assert!(j.still_trusted(k, Instant::now()));
+        j.proved(&[(k.to_string(), Instant::now())]);
+        assert!(j.still_trusted(k, Instant::now()), "accepted again: counted from zero");
+        assert!(j.still_trusted(k, Instant::now()));
+        assert!(!j.still_trusted(k, Instant::now()), "third in a row");
+        assert!(!j.still_trusted(k, Instant::now()));
     }
 
     use super::*;
